@@ -152,6 +152,23 @@ def is_hdr(path: Path) -> bool:
     return _color_cache[key] in ("smpte2084", "arib-std-b67")
 
 
+def length_and_color(path: Path) -> float | None:
+    """media_duration, and what is_hdr needs from the same look at the file: a thumbnail made next
+    doesn't start ffprobe again."""
+    ffprobe = find_tool("ffprobe")
+    if not ffprobe:
+        return None
+    key = (str(path), path.stat().st_mtime)
+    r = run_quiet([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                   "stream=color_transfer:format=duration", "-of", "default=nw=1", str(path)])
+    found = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    _color_cache[key] = found.get("color_transfer", "")
+    try:
+        return float(found["duration"])
+    except (KeyError, ValueError):
+        return None
+
+
 def sdr_filter(path: Path, vf: str) -> str:
     """vf, after turning an HDR clip into normal colours (phones, Discord and thumbnails are SDR)."""
     return f"{TO_SDR},{vf}" if is_hdr(path) else vf

@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from datetime import date, datetime
 from pathlib import Path
 import threading
+import time
 
 from . import (
     capture_controller,
@@ -82,6 +83,7 @@ class TileDelegate(QtWidgets.QStyledItemDelegate):
             self.paint_header(p, QtCore.QRectF(option.rect), index)
             return
         path = Path(index.data(Qt.UserRole))
+        self.g.maker.on_screen(path)
         r = QtCore.QRectF(option.rect)
         selected = bool(option.state & QtWidgets.QStyle.State_Selected) and self.g.grid_lit()
         # the current tile grows into focus, like the PS5, while the one before settles back
@@ -150,6 +152,78 @@ class TileDelegate(QtWidgets.QStyledItemDelegate):
             out.append((chip.translated(-cell.left(), -cell.top()), action))
             x += w + 8
         return out
+
+
+class ThumbMaker:
+    """Makes the thumbnails and lengths of captures not seen yet, one at a time so the game keeps the CPU:
+    the tiles on the screen first, then the rest of the list shown last, then everything else."""
+
+    SAVE_EVERY = 30          # seconds between saves of the lengths: quitting halfway loses no more than this
+
+    def __init__(self, ctl: capture_controller.Controller, done):
+        self.ctl, self.done = ctl, done             # done(path) is called on the worker's thread
+        self.lock = threading.Lock()                # the page adds and paints, the worker takes
+        self.waiting: dict[Path, float] = {}        # the captures still to do, in order, with their file time
+        self.painted: dict[Path, int] = {}          # those of them drawn so far, and in which repaint last
+        self.frame = 0                              # counts the grid's repaints
+        self.failed: dict[Path, float] = {}         # couldn't be read: not tried again this visit, unless the file changes
+        self.now: Path | None = None                # being made right now
+        self.running = False
+
+    def add(self, paths: list[Path]):
+        """The captures of the list now shown go before those of the lists before it."""
+        with self.lock:
+            new = {p: t for p in paths if p != self.now and self.failed.get(p) != (t := self.ctl.modified_of(p))}
+            self.waiting = {**new, **{p: t for p, t in self.waiting.items() if p not in new}}
+            if not self.waiting or self.running:
+                return
+            self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def on_screen(self, path: Path):
+        """The grid just drew this capture's tile."""
+        with self.lock:
+            if path in self.waiting:
+                self.painted.pop(path, None)        # to the end: the order they were drawn in
+                self.painted[path] = self.frame
+
+    def _take(self) -> tuple[Path, float] | None:
+        with self.lock:
+            # the first tile of the latest repaint, or else the first in line
+            self.now = max(self.painted, key=self.painted.get) if self.painted else next(iter(self.waiting), None)
+            if self.now is None:
+                self.running = False
+                return None
+            self.painted.pop(self.now, None)
+            return self.now, self.waiting.pop(self.now)
+
+    def _run(self):
+        saved = time.monotonic()
+        while job := self._take():
+            path, changed = job
+            try:
+                if not path.exists():               # deleted while it waited
+                    continue
+                clip = path.suffix.lower() != ".png"
+                if clip and path not in self.ctl.lengths:
+                    self.ctl.lengths[path] = media.length_and_color(path)
+                made = media.make_thumb(path, self.ctl.thumbs_dir) and (not clip or self.ctl.lengths.get(path) is not None)
+            except Exception:                       # one bad capture never holds up the others
+                runtime.log.exception("could not make the thumbnail of %s", path)
+                made = False
+            if not made:
+                self.failed[path] = changed
+            self.done(str(path))
+            if time.monotonic() - saved > self.SAVE_EVERY:
+                self._save()
+                saved = time.monotonic()
+        self._save()
+
+    def _save(self):
+        try:
+            self.ctl.save_lengths()
+        except OSError:
+            runtime.log.exception("could not save the clip lengths")
 
 
 class CategoryDelegate(QtWidgets.QStyledItemDelegate):
@@ -260,7 +334,7 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         self.cats: list[tuple[str, list[Path]]] = []
         self.items: list[Path] = []
         self.marked: set[Path] = set()
-        self._making: set[Path] = set()            # thumbnails being made now (one job per file)
+        self.maker = ThumbMaker(ctl, lambda path: runtime.safe_emit(self.thumb_ready, path))
         self.by_size = False
         self.select_mode = False      # Select pressed: a click (or ✕ / Enter) picks instead of opening
         self._deleting = False        # the picked captures are on their way to the Recycle Bin
@@ -406,6 +480,7 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
     def open(self, game: str | None = None, back_to=None, fresh: bool = False):
         """fresh: opened from outside (the tray), not from another page."""
         self.back_to = back_to      # what Back returns to (None: just close)
+        self.maker.failed = {}      # captures that couldn't be read get one new try
         ui_theme.dress(self)
         self.setGeometry(windows.ui_screen(fresh).geometry())
         self._load(select=game)
@@ -523,26 +598,14 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
                 item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
                 self.grid.addItem(item)
                 self.rows.append(p)
-                if (self.ctl.thumb(p) is None or (p.suffix.lower() != ".png" and self.ctl.length_of(p) is None)) \
-                        and p not in self._making:
+                if self.ctl.thumb(p) is None or (p.suffix.lower() != ".png" and self.ctl.length_of(p) is None):
                     missing.append(p)
         self._size_rows()
         if self.items:
             self.select_item(max(0, min(select_row, len(self.items) - 1)))
         self._update_info()
         if missing:
-            self._making |= set(missing)       # a refresh meanwhile doesn't start them again
-            def run():   # thumbnails and lengths for captures not seen yet
-                for p in missing:
-                    try:
-                        media.make_thumb(p, self.ctl.thumbs_dir)
-                        if p.suffix.lower() != ".png" and p not in self.ctl.lengths:
-                            self.ctl.lengths[p] = media.media_duration(p)
-                    finally:
-                        self._making.discard(p)
-                    runtime.safe_emit(self.thumb_ready, str(p))
-                self.ctl.save_lengths()
-            threading.Thread(target=run, daemon=True).start()
+            self.maker.add(missing)
 
     def _days(self, items: list[Path]) -> list[tuple[str | None, list[Path]]]:
         """Newest first, in three groups: Today, This week (the 6 days before), All earlier captures. Sorted by size there
@@ -572,8 +635,8 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
             self.grid.setCurrentRow(self.rows.index(self.items[i]))
 
     def _on_thumb(self, path: str):
-        self.tiles.forget(path)
-        self.grid.viewport().update()
+        if self.tiles.cache.pop(path, None) is not None:    # never drawn: nothing on the screen to change
+            self.grid.viewport().update()
 
     def _update_info(self):
         name = self.cats[self.games.currentRow()][0] if self.cats else ""
@@ -770,6 +833,8 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
                   ("k:Esc", "Back")], input_devices.input_mode().mode)
 
     def eventFilter(self, obj, event):
+        if obj is self.grid.viewport() and event.type() == QtCore.QEvent.Paint:
+            self.maker.frame += 1
         if obj is self.search and event.type() == QtCore.QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:        # Esc empties the search first, then leaves it
                 if self.search.text():

@@ -263,6 +263,67 @@ assert seen == [("clips", {boss}), ("shots", {shot}), ("recordings", {rec}), ("a
 gallery.search.setText("boss"); gallery.close_gallery(); assert gallery.search.text() == ""
 print("gallery search and Show PASS")
 
+# ---- 10b) thumbnails: what is on the screen first, one at a time, a bad capture is no obstacle
+import hashlib
+import os
+from clipxp import media
+assert wait(lambda: not gallery.maker.running)
+ctl = controller(clips_dir=str(tmp / "Many"))
+ours = []
+for i in range(120):
+    p = ctl.clips_dir / f"Game {i % 6}" / f"Clip_{i:03d}_30s.mp4"
+    p.parent.mkdir(exist_ok=True); p.write_bytes(b"x"); os.utime(p, (time.time() - i * 60,) * 2)
+    ours.append(p)
+library = ctl.all_captures()            # the old clips folders' too
+order, go, at_once, most = [], threading.Semaphore(0), [], []
+bad = ours[5]
+
+
+def fake_thumb(path, folder):
+    at_once.append(path); most.append(len(at_once))
+    go.acquire()
+    order.append(path); at_once.remove(path)
+    if path == bad:
+        raise OSError("damaged")
+    out = folder / (hashlib.md5(str(path).encode()).hexdigest() + ".jpg")
+    out.write_bytes(b"x")
+    return out
+
+
+def on_screen():
+    view = gallery.grid.viewport().rect()
+    return [p for i, p in enumerate(gallery.rows)
+            if p is not None and gallery.grid.visualItemRect(gallery.grid.item(i)).intersects(view)]
+
+
+with patch.object(media, "make_thumb", fake_thumb), patch.object(media, "media_duration", lambda p: 30.0), \
+        patch.object(media, "length_and_color", lambda p: 30.0, create=True):
+    gallery = ui_gallery.Gallery(ctl, ui_viewer.Viewer(ctl))
+    gallery.open(); assert wait(lambda: at_once)
+    for _ in range(5): app.processEvents()
+    gallery.grid.scrollToBottom()
+    for _ in range(5): app.processEvents()
+    visible = on_screen(); assert 0 < len(visible) < 60 and library[0] not in visible
+    go.release(len(visible) + 1); assert wait(lambda: len(order) == len(visible) + 1)
+    assert order[1:] == visible, "after the one being made: the tiles on the screen, from the top"
+    gallery.games.setCurrentRow([c[0] for c in gallery.cats].index("Game 4"))    # another game, while the rest is still waiting
+    for _ in range(5): app.processEvents()
+    visible = [p for p in on_screen() if p not in order]; before = len(order); assert visible
+    go.release(len(visible) + 1); assert wait(lambda: len(order) == before + len(visible) + 1)
+    assert set(order[before + 1:]) == set(visible), "the game now shown, not the one before it"
+    gone = next(p for p in ours if p not in order and p not in at_once and p != bad); gone.unlink()
+    gallery.close_gallery()             # the rest is still made
+    go.release(500); assert wait(lambda: not gallery.maker.running)
+    assert len(order) == len(set(order)) and set(order) == set(library) - {gone}, "each once, none held up"
+    assert max(most) == 1, "never two at a time"
+    order_all = list(order); order.clear(); gallery.open(); assert wait(lambda: order == [bad]), "a new visit tries the damaged one again"
+    assert wait(lambda: not gallery.maker.running)
+    for _ in range(3): gallery.refresh()
+    assert not gallery.maker.running and order == [bad], "but not at every refresh"
+    gallery.close_gallery()
+saved = json.loads((ctl.thumbs_dir / "lengths.json").read_text(encoding="utf-8")); assert len(saved) == sum(p.suffix == ".mp4" for p in order_all)
+print("thumbnails: on the screen first PASS")
+
 # ---- 11) notices: an error isn't covered by a smaller notice, and the bar says it again once
 from clipxp import ui_notices
 toast = ui_notices.Toast()
