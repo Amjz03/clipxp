@@ -283,12 +283,20 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
 
     def _on_grow(self, value):
         self.grow = float(value)
-        self.grid.viewport().update()
+        if self.grow == 1.0:        # there: everything once more
+            self.grid.viewport().update()
+            return
+        out = self.PAD + self.TW // 20         # the grown tile's ring and glow reach over its neighbours' edges
+        for row in {self._row, self.last_row}:      # only these two change from one step to the next
+            index = self.model.index(row)
+            if index.isValid():
+                self.grid.viewport().update(self.grid.visualRect(index).adjusted(-out, -out, out, out))
 
     def _regrow(self, row: int):
         """The current tile changed: it grows into focus."""
         self.last_row, self._row = self._row, row
         self.grow = 0.0
+        self.grid.viewport().update()          # one still settling from the move before, and the old one's buttons
         self.grow_to(True)
 
     def _room(self) -> int:
