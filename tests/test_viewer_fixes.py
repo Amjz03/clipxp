@@ -139,8 +139,8 @@ print("preview offset PASS")
 from PySide6 import QtGui
 good, bad = root / "Screenshot_2026-10-27_10-00-00.png", root / "Screenshot_2026-10-27_10-00-01.png"
 QtGui.QImage(64, 64, QtGui.QImage.Format_RGB32).save(str(good)); bad.write_bytes(b"not a png")
-v.open([good, bad], 0); app.processEvents()
-assert not v.image.pixmap().isNull()
+v.open([good, bad], 0)
+assert wait(lambda: not v.image.pixmap().isNull()), "read off the window's thread, then shown"
 v.step(1); app.processEvents()
 assert v.image.pixmap().isNull() and v.stage.currentWidget() is v.msg, "the old picture is gone"
 print("damaged picture PASS")

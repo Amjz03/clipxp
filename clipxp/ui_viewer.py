@@ -23,6 +23,75 @@ from . import (
 )
 
 
+class PictureLoader(QtCore.QObject):
+    """Reads screenshots off the window's thread: a 4K PNG takes a few tenths of a second. One at a time, and only
+    what's still wanted: stepping on replaces what was asked for before, so nothing piles up."""
+
+    ready = QtCore.Signal(str, QtGui.QImage, QtGui.QImage)   # path, fitted, the whole picture (only for main); empty = damaged
+
+    def __init__(self, parent: QtCore.QObject):
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self.main: Path | None = None        # the one shown large, first in line
+        self.size = QtCore.QSize()           # the room it has now (read once it's decoded, so a resize meanwhile counts)
+        self._small: list[Path] = []         # neighbours without a thumbnail
+        self._todo: list[Path] = []
+        self._busy: Path | None = None
+        self._thread: threading.Thread | None = None
+
+    def ask(self, main: Path | None, small: list[Path] = ()):
+        """What's wanted from now on, instead of what was."""
+        with self._lock:
+            self.main, self._small = main, [p for p in small if p != main]
+            self._todo = [p for p in ([main] if main else []) + self._small if p != self._busy]
+            if self._todo and self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def finish(self):
+        """ClipXP quits: nothing more is read, and the one being read ends first."""
+        self.ask(None)
+        thread = self._thread
+        if thread is not None:
+            thread.join(3)
+
+    def _wanted(self, path: Path) -> bool:
+        return path == self.main or path in self._small
+
+    def _run(self):
+        while True:
+            with self._lock:
+                if not self._todo:
+                    self._thread = None
+                    return
+                path = self._busy = self._todo.pop(0)
+            try:
+                data = path.read_bytes()     # the file is let go before the slow part, so Delete isn't held up
+            except OSError as e:
+                runtime.log.warning("could not read %s: %s", path.name, e)
+                data = b""
+            with self._lock:
+                if not self._wanted(path):   # stepped on meanwhile
+                    self._busy = None
+                    continue
+            img = QtGui.QImage.fromData(data)
+            if not img.isNull():             # the format a pixmap has, so it's scaled to the very same picture
+                img = img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied if img.hasAlphaChannel()
+                                          else QtGui.QImage.Format_RGB32)
+            with self._lock:
+                self._busy = None
+                main, wanted, room = path == self.main, self._wanted(path), self.size
+            if wanted:
+                if img.isNull() or room.isEmpty():
+                    fitted = img
+                elif main:
+                    fitted = img.scaled(room, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                else:
+                    fitted = img.scaled(Neighbours.W * 2, Neighbours.H * 2, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                runtime.safe_emit(self.ready, str(path), fitted, img if main else QtGui.QImage())
+            data = img = fitted = None       # 33 MB for a 4K picture: not kept until the next one
+
+
 class Viewer(QtWidgets.QWidget):
     """Check a capture right after taking it: play, scrub, trim, step through, delete."""
 
@@ -38,6 +107,10 @@ class Viewer(QtWidgets.QWidget):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setProperty("clipxpPage", "viewer")
         self.ctl = ctl
+        self._loader = PictureLoader(self)
+        self._loader.ready.connect(self._on_picture)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self._loader.finish)
+        self._full: QtGui.QImage | None = None   # the screenshot shown, whole: a resize fits it again without reading it
         self._phone_watch: set = set()   # phone links still being made, for their notice
         self.items: list[Path] = []
         self.index = 0
@@ -460,12 +533,15 @@ class Viewer(QtWidgets.QWidget):
 
     def _make_ambient(self) -> QtGui.QImage | None:
         """A tiny copy of the capture: drawn over the whole page it's a soft blur of its colours."""
-        src = self.ctl.thumb(self.current) if self.is_video() else self.current
+        src = self.ctl.thumb(self.current)       # a screenshot without one: from the picture, once it's read
         if not src:
             return None
         reader = QtGui.QImageReader(str(src))
         reader.setScaledSize(QtCore.QSize(48, 27))
-        img = reader.read()
+        return self._blurred(reader.read())
+
+    @staticmethod
+    def _blurred(img: QtGui.QImage) -> QtGui.QImage | None:
         return None if img.isNull() else img.scaled(192, 108, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
     @property
@@ -512,10 +588,16 @@ class Viewer(QtWidgets.QWidget):
     def close_viewer(self):
         self.phone_panel.close_panel()
         self._release()
-        self.image.clear()       # a screenshot fitted to the screen: up to 15 MB
+        self._drop_picture()
         self.hide()
         self._drop_timer.start()
         self.closed.emit()
+
+    def _drop_picture(self):
+        """A screenshot fitted to the screen is up to 15 MB, the whole one 33 MB at 4K."""
+        self._loader.ask(None)
+        self._full = None
+        self.image.clear()
 
     def _release(self):
         self._watchdog.stop()
@@ -572,8 +654,10 @@ class Viewer(QtWidgets.QWidget):
         path = self.current
         runtime.log.info("viewer: %s (%s) on %s", path.name, path.parent.name, self.screen().name() if self.screen() else "?")
         self._show_title()
+        self._full = None
         self._ambient = self._make_ambient()
         self.neighbours.set_items(self.items, self.index)
+        self._loader.ask(None if self.is_video() else path, self.neighbours.missing())
         self.update()
         self.sub.setToolTip(str(path))
         self.counter.setText(language.tr("{n} of {total}", n=self.index + 1, total=len(self.items)))
@@ -620,15 +704,54 @@ class Viewer(QtWidgets.QWidget):
             self._on_error()
 
     def _fit_image(self):
+        """The screenshot in its frame: its thumbnail at first, the picture itself once it's read (_on_picture)."""
         if not self.items or self.stage.currentWidget() is not self.image:
             return                               # a fit asked for earlier, but a video shows now
-        pm = QtGui.QPixmap(str(self.current))
-        if pm.isNull():                          # missing or damaged: never the last picture under this title
-            self.image.clear()
-            self._show_msg("This picture can't be shown here. Use “Show in folder” to find it.")
+        size = QtGui.QImageReader(str(self.current)).size() if self._full is None else self._full.size()
+        if size.isEmpty():
+            self._show_damaged()
             return
-        self._fit_card(pm.width() / max(1, pm.height()))
-        self.image.setPixmap(pm.scaled(self.stage.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self._fit_card(size.width() / size.height())
+        room = self._loader.size = self.stage.size()
+        if self._full is not None:
+            self.image.setPixmap(QtGui.QPixmap.fromImage(self._full.scaled(room, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+            return
+        thumb = self.ctl.thumb(self.current)
+        pm = QtGui.QPixmap(str(thumb)) if thumb else QtGui.QPixmap()
+        if pm.isNull():
+            self.image.clear()                   # an empty frame of the right shape, never the last picture
+        else:                                    # to the picture's own size: the thumbnail's is rounded
+            self.image.setPixmap(pm.scaled(size.scaled(room, Qt.KeepAspectRatio), Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+
+    def _show_damaged(self):                     # missing or damaged: never the last picture under this title
+        self.image.clear()
+        self._show_msg("This picture can't be shown here. Use “Show in folder” to find it.")
+
+    def _on_picture(self, path: str, fitted: QtGui.QImage, full: QtGui.QImage):
+        """A screenshot was read: the one shown (full is the whole of it), or a neighbour without a thumbnail."""
+        if not (self.isVisible() and self.items):
+            return
+        self.neighbours.fill(Path(path), fitted)
+        if self.is_video() or str(self.current) != path or self._full is not None:
+            return                               # you moved on since
+        if fitted.isNull():
+            if self.stage.currentWidget() is self.image:
+                self._show_damaged()
+            return
+        if full.isNull():
+            return                               # read as a neighbour; the whole one is on its way
+        self._full = full
+        if self._ambient is None:
+            self._ambient = self._blurred(fitted.scaled(48, 27, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+            self.update()
+        if self.stage.currentWidget() is self.image:
+            self._fit_card(full.width() / full.height())
+            if fitted.size() == full.size().scaled(self.stage.size(), Qt.KeepAspectRatio):
+                self.image.setPixmap(QtGui.QPixmap.fromImage(fitted))
+            else:                                # the room changed since
+                self._fit_image()
+        if self.sharing:
+            self._show_share_thumb()
 
     def _fit_card(self, aspect: float | None = None):
         """The frame is as wide as the picture in it, no black bars at the sides. aspect: the picture's
@@ -776,7 +899,10 @@ class Viewer(QtWidgets.QWidget):
         self.title.setText(star + name.replace("&", "&amp;").replace("<", "&lt;"))
         self.title.setToolTip(path.name)
         self.sub.setText(" " + path.parent.name.replace("&", "&&"))
-        self.when_chip.setText(" " + catalog.time_ago(path.stat().st_mtime))
+        try:
+            self.when_chip.setText(" " + catalog.time_ago(path.stat().st_mtime))
+        except OSError:                          # gone since: its place says so, not the last capture
+            self.when_chip.setText("")
         self.size_chip.setText(" " + catalog.human_size(catalog.file_size(path)))
         length = self.ctl.length_of(path) if self.is_video() else None
         self.length_chip.setText(" " + language.clock(int(length * 1000)) if length else "")
@@ -961,11 +1087,7 @@ class Viewer(QtWidgets.QWidget):
             length = self.ctl.length_of(path) if video else None
             self.share_caption.setText("   ·   ".join(x for x in (name, language.clock(int(length * 1000)) if length else "",
                                                                size, path.parent.name) if x))
-            thumb = self.ctl.thumb(path) if video else path
-            pm = QtGui.QPixmap(str(thumb)) if thumb else QtGui.QPixmap()
-            if not pm.isNull():
-                pm = ui_theme.rounded_pixmap(thumb, 176, 99, 14)
-            self.share_thumb.setPixmap(pm)
+            self._show_share_thumb()
             for k, c in self.dest_cards.items():
                 c.setVisible(video or k in ("copy", "phone"))
             self._opts_open = False
@@ -976,6 +1098,13 @@ class Viewer(QtWidgets.QWidget):
         self._sync()
         if not on:
             self._pick_focus()
+
+    def _show_share_thumb(self):
+        thumb = self.ctl.thumb(self.current)
+        pm = QtGui.QPixmap(str(thumb)) if thumb else QtGui.QPixmap()
+        if pm.isNull() and not self.is_video():
+            pm = self.image.pixmap()             # no thumbnail: the picture in the frame, once it's read
+        self.share_thumb.setPixmap(pm if pm.isNull() else ui_theme.rounded_pixmap(pm, 176, 99, 14))
 
     def _choose_dest(self, key: str):
         """Where the capture goes; the line under the cards says what goes with it."""
@@ -1250,6 +1379,7 @@ class Viewer(QtWidgets.QWidget):
         self._release()
         self.back_to = None
         self.hide()
+        self._drop_picture()
         self._drop_timer.start()
         self.away.emit()
         open_it(path)
@@ -1420,13 +1550,24 @@ class Neighbours(QtWidgets.QWidget):
 
     def _picture(self, path: Path) -> QtGui.QPixmap:
         if path not in self._pix:
-            src = self.ctl.thumb(path) if path.suffix.lower() != ".png" else path
+            src = self.ctl.thumb(path)
             reader = QtGui.QImageReader(str(src)) if src else None
             if reader is not None:
                 reader.setScaledSize(QtCore.QSize(self.W * 2, self.H * 2))
             img = reader.read() if reader is not None else QtGui.QImage()
             self._pix[path] = QtGui.QPixmap.fromImage(img)
         return self._pix[path]
+
+    def missing(self) -> list[Path]:
+        """Screenshots here without a thumbnail, nearest first: read off this thread, then filled in."""
+        near = sorted(self._window(), key=lambda i: abs(i - self.index))
+        return [p for p in (self.items[i] for i in near) if p.suffix.lower() == ".png" and self._picture(p).isNull()]
+
+    def fill(self, path: Path, img: QtGui.QImage):
+        if path in self._pix and self._pix[path].isNull() and not img.isNull():
+            self._pix[path] = QtGui.QPixmap.fromImage(
+                img.scaled(self.W * 2, self.H * 2, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+            self.update()
 
     def _rects(self):
         for k, i in enumerate(self._window()):

@@ -224,7 +224,7 @@ def qicon(name: str, color: str = INK) -> QtGui.QIcon:
     return QtGui.QIcon(icon_pixmap(name, 18, color))
 
 
-def rounded_pixmap(path: Path | None, w: int, h: int, radius: int = 10, dpr: float = 2.0) -> QtGui.QPixmap:
+def rounded_pixmap(path: Path | QtGui.QPixmap | None, w: int, h: int, radius: int = 10, dpr: float = 2.0) -> QtGui.QPixmap:
     """The image cropped to fill w×h with rounded corners (dark placeholder if missing)."""
     out = QtGui.QPixmap(int(w * dpr), int(h * dpr))
     out.setDevicePixelRatio(dpr)
@@ -235,7 +235,7 @@ def rounded_pixmap(path: Path | None, w: int, h: int, radius: int = 10, dpr: flo
     clip = QtGui.QPainterPath()
     clip.addRoundedRect(0, 0, w, h, radius, radius)
     p.setClipPath(clip)
-    src = QtGui.QPixmap(str(path)) if path else QtGui.QPixmap()
+    src = path if isinstance(path, QtGui.QPixmap) else QtGui.QPixmap(str(path)) if path else QtGui.QPixmap()
     if src.isNull():
         p.fillRect(0, 0, w, h, QtGui.QColor(255, 255, 255, 18))
     else:

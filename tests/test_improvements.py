@@ -362,3 +362,95 @@ n.show_capture("", str(shot)); assert n.title.text() == "Screenshot saved"
 n.show_capture("", str(shot)); assert n.title.text() == "2 captures saved"
 n.hide(); n.show_capture("", str(shot)); assert n.title.text() == "Screenshot saved", "a new notice starts over"
 print("notices: warnings with a fix, grouped captures PASS")
+
+# ---- screenshots in the viewer: a thumbnail at once, the PNG itself read once and never on the window's thread
+import hashlib
+from PySide6 import QtGui
+from PySide6.QtCore import Qt
+ctl = controller(clips_dir=str(tmp / "Shots"))
+game = ctl.clips_dir / "Game"; game.mkdir(parents=True)
+pics = []
+for i in range(8):
+    img = QtGui.QImage(1600, 900, QtGui.QImage.Format_RGB32); img.fill(QtGui.QColor(20 * i, 90, 200 - 20 * i))
+    p = QtGui.QPainter(img); p.fillRect(100 * i, 80, 333, 471, Qt.white); p.end()
+    pics.append(game / f"Screenshot_{i}.png"); img.save(str(pics[-1]))
+thumb_of = lambda p: ctl.thumbs_dir / (hashlib.md5(str(p).encode()).hexdigest() + ".jpg")
+on_window, read, gate = [], [], threading.Event()
+gate.set()
+RealPixmap, RealReader, real_data = QtGui.QPixmap, QtGui.QImageReader, QtGui.QImage.fromData
+
+
+class CountPixmap(RealPixmap):
+    def __init__(self, *a):
+        super().__init__(*a)
+        if a and str(a[0]).endswith(".png"):
+            on_window.append(a[0])
+
+
+class CountReader(RealReader):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.name = str(a[0]) if a else ""
+
+    def read(self):
+        if self.name.endswith(".png"):
+            on_window.append(self.name)
+        return super().read()
+
+
+def count_data(data, *a):
+    read.append(threading.current_thread() is threading.main_thread())
+    gate.wait(5)
+    return real_data(data, *a)
+
+
+sharp = lambda p: RealPixmap(str(p)).scaled(viewer.stage.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation).toImage()
+shown = lambda: viewer.image.pixmap().toImage()
+idle = lambda: viewer._loader._thread is None
+with patch.object(QtGui, "QPixmap", CountPixmap), patch.object(QtGui, "QImageReader", CountReader), \
+        patch.object(QtGui.QImage, "fromData", count_data):
+    viewer = ui_viewer.Viewer(ctl)
+    # no thumbnails: an empty frame, then the picture; the neighbours fill in after it, each read once
+    gate.clear()
+    viewer.open(list(pics), 0); app.processEvents()
+    assert viewer.image.pixmap().isNull() and viewer.stage.currentWidget() is viewer.image
+    gate.set()
+    assert wait(lambda: idle() and not viewer.neighbours.missing()), "the neighbours are filled in"
+    assert shown() == sharp(pics[0]) and viewer._ambient is not None
+    assert on_window == [] and read == [False] * 7, (on_window, read)       # the seven in the row
+    viewer.toggle_full(); app.processEvents(); assert shown() == sharp(pics[0])
+    viewer.toggle_full(); app.processEvents(); assert shown() == sharp(pics[0])
+    assert len(read) == 7, "a resize doesn't read it again"
+    viewer.close_viewer()
+    assert viewer._full is None and viewer.image.pixmap().isNull(), "nothing kept once closed"
+
+    # with thumbnails: one of the picture's final size at once
+    for p in pics:
+        real_data(p.read_bytes()).scaled(480, 270).save(str(thumb_of(p)))
+    viewer.neighbours._pix.clear(); read.clear(); gate.clear()
+    viewer.open(list(pics), 0); app.processEvents()
+    first = shown()
+    assert not first.isNull() and first.size() == sharp(pics[0]).size() and first != sharp(pics[0])
+    viewer.enter_share(); assert not viewer.share_thumb.pixmap().isNull(); viewer._set_sharing(False); app.processEvents()
+    # stepping on while it's read: only the last one is read next, and the first never shows
+    for _ in range(6):
+        viewer.step(1); app.processEvents()
+    gate.set()
+    assert wait(lambda: viewer._full is not None) and wait(idle)
+    assert shown() == sharp(pics[6]) and on_window == [] and read == [False] * 2, (on_window, read)
+
+    # closed while it's read: the late picture is dropped
+    gate.clear(); viewer.step(-1); app.processEvents(); viewer.close_viewer(); gate.set()
+    assert wait(idle); app.processEvents()
+    assert viewer._full is None and viewer.image.pixmap().isNull()
+
+    # damaged halfway (the header and the thumbnail are fine), or gone: the message, never the last picture
+    pics[1].write_bytes(pics[1].read_bytes()[:900])
+    viewer.open(list(pics), 0); assert wait(lambda: viewer._full is not None)
+    viewer.step(1)
+    assert wait(lambda: viewer.stage.currentWidget() is viewer.msg) and viewer.image.pixmap().isNull()
+    viewer.step(-1); assert wait(lambda: viewer._full is not None)
+    pics[1].unlink(); viewer.step(1); app.processEvents()
+    assert viewer.stage.currentWidget() is viewer.msg and viewer.image.pixmap().isNull()
+    viewer.close_viewer(); assert wait(idle)
+print("screenshots in the viewer: read once, off the window's thread PASS")
