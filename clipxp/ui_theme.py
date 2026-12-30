@@ -628,11 +628,11 @@ def mirror(w: QtWidgets.QWidget, r: QtCore.QRectF) -> QtCore.QRectF:
 
 
 GALLERY_STYLE = VIEWER_STYLE + f"""
-QListWidget {{ background: transparent; border: none; outline: none; color: {INK}; }}
+QListWidget, QListView#grid {{ background: transparent; border: none; outline: none; color: {INK}; }}
 QListWidget#games {{ font-size: 14px; }}
-QListWidget#grid {{ font-size: 12px; }}
-QListWidget#grid::item {{ border-radius: 12px; padding: 6px; color: {MUTED}; }}
-QListWidget#grid::item:selected {{ background: rgba(255,255,255,24); color: {INK}; }}
+QListView#grid {{ font-size: 12px; }}
+QListView#grid::item {{ border-radius: 12px; padding: 6px; color: {MUTED}; }}
+QListView#grid::item:selected {{ background: rgba(255,255,255,24); color: {INK}; }}
 QPushButton#kind {{ min-height: 44px; padding: 0 18px; border-radius: 22px; font-size: 16px; font-weight: 400; }}
 QLineEdit#search {{ min-height: 44px; border-radius: 22px; font-size: 16px; background: rgba(255,255,255,26); border: 1px solid rgba(255,255,255,36); padding: 0 18px; }}
 #details {{ background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20); border-radius: 18px; }}

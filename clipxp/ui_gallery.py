@@ -8,8 +8,9 @@ if TYPE_CHECKING:
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+import os
 import threading
 
 from . import (
@@ -24,6 +25,78 @@ from . import (
     ui_widgets,
     windows,
 )
+
+
+class TileModel(QtCore.QAbstractListModel):
+    """The grid's rows: captures, and the days' headings over them. Nothing is made per capture when the
+    list changes; the words under a tile are made when it's drawn (or read out)."""
+
+    def __init__(self, gallery: "Gallery"):
+        super().__init__(gallery)
+        self.g = gallery
+        self.rows: list[Path | None] = []                  # None: a day's heading
+        self.heads: dict[int, tuple[str, str]] = {}        # a heading's row: the day, how many and how big
+
+    def show(self, rows: list[Path | None], heads: dict[int, tuple[str, str]]):
+        self.beginResetModel()
+        self.rows, self.heads = rows, heads
+        self.endResetModel()
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def flags(self, index):
+        if not index.isValid() or self.rows[index.row()] is None:
+            return Qt.NoItemFlags
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        p = self.rows[index.row()]
+        if p is None:
+            day, sub = self.heads[index.row()]
+            return day if role == Qt.DisplayRole else sub if role == Qt.UserRole + 1 else None
+        return str(p) if role == Qt.UserRole else self.g.words(p) if role == Qt.DisplayRole else None
+
+    def match(self, start, role, value, hits=1, flags=Qt.MatchStartsWith | Qt.MatchWrap):
+        """Letters typed in the grid go to the next title that starts with them: the titles are enough for
+        that, not all the words of every tile."""
+        if role != Qt.DisplayRole or hits != 1 or flags != Qt.MatchStartsWith | Qt.MatchWrap:
+            return super().match(start, role, value, hits, flags)
+        typed, metas, count = value.casefold(), self.g.ctl.all_meta(), len(self.rows)
+        for row in ((start.row() + i) % count for i in range(count)):
+            p = self.rows[row]
+            title = self.heads[row][0] if p is None else self.g.title(p, metas)
+            if title.casefold().startswith(typed):
+                return [self.index(row)]
+        return []
+
+
+class GridItem(QtCore.QPersistentModelIndex):
+    """One row of the grid: data(role) and text(), like QListWidget's item."""
+
+    def text(self) -> str:
+        return self.data(Qt.DisplayRole)
+
+
+class Grid(QtWidgets.QListView):
+    """The tiles: a list with rows by number, like QListWidget, over a model that makes no item per capture."""
+
+    def count(self) -> int:
+        return self.model().rowCount()
+
+    def item(self, row: int) -> GridItem:
+        return GridItem(self.model().index(row))
+
+    def visualItemRect(self, item: GridItem) -> QtCore.QRect:
+        return self.visualRect(self.model().index(item.row()))
+
+    def currentRow(self) -> int:
+        return self.currentIndex().row()
+
+    def setCurrentRow(self, row: int):
+        self.setCurrentIndex(self.model().index(row))
 
 
 class TileDelegate(QtWidgets.QStyledItemDelegate):
@@ -58,9 +131,8 @@ class TileDelegate(QtWidgets.QStyledItemDelegate):
         else:
             self.cache.pop(path, None)
 
-    def sizeHint(self, option, index):
-        hint = index.data(Qt.SizeHintRole)
-        return hint if hint else QtCore.QSize(self.g.TW + 2 * self.g.PAD, self.g.TH + self.g.PAD + self.g.TEXT_H + self.g.ACTIONS_H)
+    def sizeHint(self, option, index):       # asked for every row at each layout: ready-made sizes
+        return self.g.head_size if self.g.model.rows[index.row()] is None else self.g.tile_size
 
     def paint_header(self, p: QtGui.QPainter, r: QtCore.QRectF, index):
         """A day's heading over its captures: Today, Yesterday, 23 Nov; with how many and how big."""
@@ -240,12 +312,8 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         """Tiles all one size; a day's heading as wide as the grid, so its captures start a new line."""
         room = room if room is not None else self._room()
         cell = cell if cell is not None else self.TW + 2 * self.PAD
-        tile, head = QtCore.QSize(cell, self.TH + self.PAD + self.TEXT_H + self.ACTIONS_H), QtCore.QSize(max(cell, room - 2), self.HEADER_H)
-        for i in range(self.grid.count()):
-            item = self.grid.item(i)
-            want = head if item.data(Qt.UserRole) is None else tile
-            if item.sizeHint() != want:
-                item.setSizeHint(want)
+        self.tile_size = QtCore.QSize(cell, self.TH + self.PAD + self.TEXT_H + self.ACTIONS_H)
+        self.head_size = QtCore.QSize(max(cell, room - 2), self.HEADER_H)
 
     def __init__(self, ctl: capture_controller.Controller, viewer: "Viewer"):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -260,6 +328,8 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         self.cats: list[tuple[str, list[Path]]] = []
         self.items: list[Path] = []
         self.marked: set[Path] = set()
+        self._unready: set[Path] = set()           # no thumbnail or length at the last look at the folders
+        self._texts: dict[Path, str] = {}          # what the search looks through, for each capture
         self._making: set[Path] = set()            # thumbnails being made now (one job per file)
         self.by_size = False
         self.select_mode = False      # Select pressed: a click (or ✕ / Enter) picks instead of opening
@@ -359,7 +429,9 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         rail.addWidget(self.games, 1)
         self.storage = StorageMeter()
         rail.addWidget(self.storage)
-        self.grid = QtWidgets.QListWidget(objectName="grid")
+        self.grid = Grid(objectName="grid")
+        self.model = TileModel(self)
+        self.grid.setModel(self.model)
         self.grid.setViewMode(QtWidgets.QListView.IconMode)
         self.tiles = TileDelegate(self)
         self.grid.setItemDelegate(self.tiles)
@@ -368,13 +440,13 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         self.grid.setUniformItemSizes(False)     # a day's heading is a row of its own
         self.grid.setWordWrap(True)
         self.grid.setSpacing(0)
-        self.rows: list[Path | None] = []        # what each row of the grid is: a capture, or a day's heading
         self.quick_rects: list = []              # where the current tile's Play / Share / Trim are drawn
         self.grid.viewport().installEventFilter(self)
-        self.grid.itemDoubleClicked.connect(lambda item: None if self.selecting or item.data(Qt.UserRole) is None
-                                            else self.open_selected())
-        self.grid.itemClicked.connect(self._clicked)
-        self.grid.currentRowChanged.connect(lambda row: (self._update_info(), self._regrow(row)))
+        self.grid.doubleClicked.connect(lambda index: None if self.selecting or self.rows[index.row()] is None
+                                        else self.open_selected())
+        self.grid.clicked.connect(self._clicked)
+        self.grid.selectionModel().currentChanged.connect(
+            lambda index, _: (self._update_info(), self._regrow(index.row())))
         self.grid.installEventFilter(self)
         self.search.installEventFilter(self)
         for w in (*self._head_nav(all=True), self.games):
@@ -449,7 +521,7 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         self.search.blockSignals(True)
         self.search.clear()      # the next visit starts with everything
         self.search.blockSignals(False)
-        self.grid.clear()        # the tiles' pixmaps go with it; reopening rebuilds them in ~0.1 s
+        self.model.show([], {})  # the tiles' pixmaps go with it; reopening rebuilds them in ~0.1 s
         self.tiles.forget()
         self.items = []
 
@@ -467,23 +539,27 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
     # ---- content
     def _load(self, select: str | None = None, row: int = 0):
         everything = self.ctl.all_captures()
+        self._unready = set(self.ctl.not_ready(everything))
+        self._texts.clear()
         self.marked &= set(everything)
         favs = self.ctl.favorites()
         by_game: dict[str, list[Path]] = {}
         for p in everything:   # already newest first, so games are ordered by latest capture
-            by_game.setdefault(p.parent.name, []).append(p)
-        games = list(by_game.items())
+            by_game.setdefault(self.game_of(p), []).append(p)
+        games = [(name, paths, sum(map(self.ctl.size_of, paths))) for name, paths in by_game.items()]
         if self.by_size:   # biggest games first, and inside each list the biggest captures first
-            games.sort(key=lambda kv: sum(self.ctl.size_of(p) for p in kv[1]), reverse=True)
+            games.sort(key=lambda g: g[2], reverse=True)
+        loved = [p for p in everything if self.ctl._fav_key(p) in favs]
+        sizes = [sum(g[2] for g in games), sum(map(self.ctl.size_of, loved)), *(g[2] for g in games)]
         self.cats = [("All", everything),
-                     (self.FAVORITES, [p for p in everything if self.ctl._fav_key(p) in favs]),
-                     *games]
+                     (self.FAVORITES, loved),
+                     *((name, paths) for name, paths, _ in games)]
         if self.by_size:
             self.cats = [(n, sorted(ps, key=self.ctl.size_of, reverse=True)) for n, ps in self.cats]
         self.games.blockSignals(True)
         self.games.clear()
-        for name, items in self.cats:
-            size = catalog.human_size(sum(self.ctl.size_of(p) for p in items))
+        for (name, items), total in zip(self.cats, sizes):
+            size = catalog.human_size(total)
             item = QtWidgets.QListWidgetItem(f"{name}   {len(items)}  ·  {size}")
             lead = ("gallery" if name == "All" else "star" if name == self.FAVORITES
                     else (self.ctl.thumb(items[0]) if items else None))
@@ -498,35 +574,23 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         if cat_row < 0 or cat_row >= len(self.cats):
             return
         self.items = self._shown(self.cats[cat_row][1])
-        self._items_size = sum(self.ctl.size_of(p) for p in self.items)   # once, not at every move of the highlight
-        self.grid.clear()
-        self.rows = []
+        self._items_size = 0        # added up once, not at every move of the highlight
         self.quick_rects = []
-        missing = []
-        all_cat = self.cats[cat_row][0] == "All"
+        self.all_cat = self.cats[cat_row][0] == "All"
+        rows, heads = [], {}
         for day, paths in self._days(self.items):
+            size = sum(map(self.ctl.size_of, paths))
+            self._items_size += size
             if day is not None:     # newest first: each day under its heading
-                head = QtWidgets.QListWidgetItem(day)
-                head.setFlags(Qt.NoItemFlags)
-                head.setData(Qt.UserRole, None)
                 count = language.tr("1 capture") if len(paths) == 1 else language.tr("{n} captures", n=len(paths))
-                head.setData(Qt.UserRole + 1, f"{count}  ·  {catalog.human_size(sum(self.ctl.size_of(x) for x in paths))}")
-                self.grid.addItem(head)
-                self.rows.append(None)
-            for p in paths:
-                title = self.ctl.title_of(p) or catalog.capture_kind(p)
-                title = title if len(title) <= 30 else title[:29] + "…"
-                game = f"{p.parent.name}  ·  " if all_cat else ""
-                item = QtWidgets.QListWidgetItem(f"{title}\n{game}{catalog.time_ago(self.ctl.modified_of(p))}  ·  "
-                                                 f"{catalog.human_size(self.ctl.size_of(p))}")
-                item.setData(Qt.UserRole, str(p))
-                item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
-                self.grid.addItem(item)
-                self.rows.append(p)
-                if (self.ctl.thumb(p) is None or (p.suffix.lower() != ".png" and self.ctl.length_of(p) is None)) \
-                        and p not in self._making:
-                    missing.append(p)
+                heads[len(rows)] = (day, f"{count}  ·  {catalog.human_size(size)}")
+                rows.append(None)
+            rows += paths
         self._size_rows()
+        self._row = -1          # rows of the old list: none of them settles back in this one
+        self.model.show(rows, heads)
+        missing = [p for p in self.items if p in self._unready and p not in self._making
+                   and (self.ctl.thumb(p) is None or (p.suffix.lower() != ".png" and self.ctl.length_of(p) is None))]
         if self.items:
             self.select_item(max(0, min(select_row, len(self.items) - 1)))
         self._update_info()
@@ -544,22 +608,38 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
                 self.ctl.save_lengths()
             threading.Thread(target=run, daemon=True).start()
 
+    def title(self, p: Path, metas: dict) -> str:
+        title = metas.get(self.ctl._fav_key(p), {}).get("title") or catalog.capture_kind(p)
+        return title if len(title) <= 30 else title[:29] + "…"
+
+    def words(self, p: Path) -> str:
+        """What stands under a capture's tile: its title, then the game (in All), its age and its size."""
+        title = self.title(p, self.ctl.all_meta())
+        game = f"{p.parent.name}  ·  " if self.all_cat else ""
+        return f"{title}\n{game}{catalog.time_ago(self.ctl.modified_of(p))}  ·  {catalog.human_size(self.ctl.size_of(p))}"
+
     def _days(self, items: list[Path]) -> list[tuple[str | None, list[Path]]]:
         """Newest first, in three groups: Today, This week (the 6 days before), All earlier captures. Sorted by size there
         are no groups."""
         if self.by_size:
             return [(None, list(items))]
         groups: list[tuple[str | None, list[Path]]] = []
-        today = date.today()
+        midnight = datetime.combine(date.today(), datetime.min.time())
+        today, week = midnight.timestamp(), (midnight - timedelta(days=6)).timestamp()
+        names = language.tr("Today"), language.tr("This week"), language.tr("All earlier captures")
         for p in items:
-            ago = (today - datetime.fromtimestamp(self.ctl.modified_of(p)).date()).days
-            label = (language.tr("Today") if ago <= 0 else language.tr("This week") if ago < 7
-                     else language.tr("All earlier captures"))
+            made = self.ctl.modified_of(p)
+            label = names[0] if made >= today else names[1] if made >= week else names[2]
             if groups and groups[-1][0] == label:
                 groups[-1][1].append(p)
             else:
                 groups.append((label, [p]))
         return groups
+
+    @property
+    def rows(self) -> list[Path | None]:
+        """What each row of the grid is: a capture, or None for a day's heading."""
+        return self.model.rows
 
     def current_path(self) -> Path | None:
         """The capture the highlight is on (never a day's heading)."""
@@ -595,7 +675,9 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         for b in (self.all_btn, self.del_btn, self.clear_btn):
             b.setVisible(picking)
         self.del_btn.setEnabled(bool(self.marked))
-        self.all_btn.setText(language.tr("Select none") if self.items and self.marked == set(self.items) else language.tr("Select all"))
+        self.all_btn.setText(language.tr("Select none")
+                             if self.marked and len(self.marked) == len(self.items) and self.marked == set(self.items)
+                             else language.tr("Select all"))
         self.update_hints()
         if not self.del_btn.property("danger") and not self._deleting:
             self.del_btn.setText(language.tr("Delete {n}", n=len(self.marked)))
@@ -614,18 +696,27 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         first = path.stem.split("_")[0]
         return "shots" if path.suffix.lower() == ".png" else "recordings" if first == "Recording" else "clips"
 
+    @staticmethod
+    def game_of(path: Path) -> str:
+        """path.parent.name, without making another Path for every capture."""
+        return os.path.basename(os.path.dirname(str(path)))
+
     def _shown(self, items: list[Path]) -> list[Path]:
         """The game's captures that pass "Show" and the search (title, note, file name or game)."""
         words = self.search.text().casefold().split()
         if self.kind == "all" and not words:
             return list(items)
         out = []
+        metas = self.ctl.all_meta() if words else {}
         for p in items:
             if self.kind != "all" and self.kind_of(p) != self.kind:
                 continue
             if words:
-                meta = self.ctl.meta(p)
-                text = " ".join((meta.get("title", ""), meta.get("note", ""), p.stem, p.parent.name)).casefold()
+                text = self._texts.get(p)
+                if text is None:       # kept for the next key; new titles come with a new _load
+                    meta = metas.get(self.ctl._fav_key(p), {})
+                    text = " ".join((meta.get("title", ""), meta.get("note", ""), p.stem, self.game_of(p))).casefold()
+                    self._texts[p] = text
                 if not all(w in text for w in words):
                     continue
             out.append(p)
@@ -654,7 +745,7 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
         self.sort_btn.setText(language.tr("Sort: Largest") if self.by_size else language.tr("Sort: Newest"))
         self.refresh()
 
-    def _clicked(self, item):
+    def _clicked(self, _index):
         if self.selecting or QtWidgets.QApplication.keyboardModifiers() & Qt.ControlModifier:
             self.toggle_mark()       # while selecting a click picks; Ctrl+click always does, like Explorer
 
@@ -790,10 +881,10 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
                 return True
             if event.key() in ui_theme.ARROWS:
                 before = self.grid.currentRow()
-                QtWidgets.QListWidget.keyPressEvent(self.grid, event)
+                QtWidgets.QListView.keyPressEvent(self.grid, event)
                 if self.grid.currentRow() == before:   # at the grid's edge: on to the games or the buttons
-                    item = self.grid.currentItem()
-                    rect = self.grid.visualItemRect(item) if item is not None else self.grid.viewport().rect()
+                    index = self.grid.currentIndex()
+                    rect = self.grid.visualRect(index) if index.isValid() else self.grid.viewport().rect()
                     here = QtCore.QRectF(QtCore.QPointF(self.grid.viewport().mapToGlobal(rect.topLeft())),
                                          QtCore.QSizeF(rect.size()))
                     self._move(self.grid, event.key(), here)
@@ -826,9 +917,9 @@ class Gallery(ui_widgets.Grow, QtWidgets.QWidget):
             self._fit_tiles()
         if (obj is self.grid.viewport() and event.type() == QtCore.QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton and not self.selecting):    # Play / Share / Trim under the tile
-            item = self.grid.itemAt(event.position().toPoint())
-            if item is not None and self.grid.row(item) == self.grid.currentRow():
-                cell = self.grid.visualItemRect(item)
+            index = self.grid.indexAt(event.position().toPoint())
+            if index.isValid() and index == self.grid.currentIndex():
+                cell = self.grid.visualRect(index)
                 spot = event.position() - QtCore.QPointF(cell.topLeft())
                 for rect, action in self.quick_rects:
                     if rect.contains(spot):
