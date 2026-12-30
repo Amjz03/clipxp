@@ -32,11 +32,22 @@ def safe_filename(text: str) -> str:
 
 
 def folder_size_gb(folder: Path) -> float:
-    total = 0
-    for p in folder.rglob("*"):
-        if p.is_file() and ".thumbs" not in p.parts:
+    """Everything in the folder but the thumbnails, share copies too. The sizes come with the folder
+    listing on Windows, so the drive isn't asked about every file."""
+    total, folders = 0, [str(folder)]
+    while folders:
+        try:
+            entries = list(os.scandir(folders.pop()))
+        except OSError:
+            continue
+        for entry in entries:
             try:
-                total += p.stat().st_size
+                if entry.name == ".thumbs":
+                    continue
+                if entry.is_dir(follow_symlinks=False):     # a linked folder isn't in this one
+                    folders.append(entry.path)
+                elif entry.is_file():
+                    total += entry.stat().st_size
             except OSError:
                 pass
     return total / 1024 ** 3

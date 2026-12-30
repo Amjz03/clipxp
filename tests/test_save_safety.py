@@ -215,6 +215,45 @@ with patch.object(C, "_remake_hdr_thumbs"):
 assert c3.length_of(clip) is None and c2.length_of(clip) is None, "measured again, not the old 3 s"
 print("stale length dropped PASS")
 
+# ---- a start asks the drive about no clip the folder scan already listed; gone clips leave lengths.json,
+# an unplugged drive's lengths stay in it, and a clip measured in this run is looked at once, not at every save
+from collections import Counter
+old_drive = tmp / "Old drive"
+clips = [tmp / "Clips" / "Many" / f"Clip_{i}.mp4" for i in range(40)]
+far = old_drive / "Game" / "Clip_far.mp4"
+for i, f in enumerate((*clips, far)):
+    f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(b"x" * 100); _os.utime(f, (5000 + i, 5000 + i))
+def remembered(): return json.loads(ctl._lengths_file.read_text(encoding="utf-8"))
+def again():
+    with patch.object(C, "_remake_hdr_thumbs"):
+        return C(dict(preferences.DEFAULTS, clips_dir=str(tmp / "Clips"), library_dirs=[str(old_drive)], buffer_minutes=5))
+looks, real_stat = Counter(), Path.stat
+def counted(self, **kw):
+    if self.suffix == ".mp4": looks[self.name] += 1
+    return real_stat(self, **kw)
+ctl._lengths_file.write_text(json.dumps({str(f): [f.stat().st_mtime, 7.0] for f in (*clips, far)}), encoding="utf-8")
+with patch.object(Path, "stat", counted):
+    c4 = again()
+assert not looks and len(c4.lengths) == 41 and c4.length_of(clips[0]) == 7.0, looks
+clips[0].unlink(); _os.utime(clips[1], (9000, 9000)); old_drive.rename(tmp / "Unplugged")
+c5 = again(); c5.save_lengths()
+assert str(clips[0]) not in remembered() and str(clips[1]) not in remembered(), "gone, changed"
+assert far not in c5.lengths and remembered()[str(far)] == [5040, 7.0] and len(remembered()) == 39, "kept for later"
+(tmp / "Unplugged").rename(old_drive)
+assert again().length_of(far) == 7.0, "the drive is back"
+c5.lengths[clips[1]] = 8.0
+c5.lengths[clips[2]] = None; c5._measured.pop(clips[2])      # a file whose length can't be read
+looks.clear()
+with patch.object(Path, "stat", counted):
+    for _ in range(3): c5.save_lengths()
+assert looks == {clips[1].name: 1, clips[2].name: 1}, looks
+assert remembered()[str(clips[1])] == [9000, 8.0] and remembered()[str(clips[2])] == [5002, None]
+before = ctl._lengths_file.read_text(encoding="utf-8")
+with patch.object(_os, "replace", side_effect=PermissionError("in use")):
+    c5.lengths[clips[2]] = 9.0; c5.save_lengths()      # nothing raised, nothing half written
+assert ctl._lengths_file.read_text(encoding="utf-8") == before
+print("lengths without asking about every clip PASS")
+
 # ---- QA20-01: reading favorites and titles doesn't copy the whole state each time
 calls = []
 real_read = preferences._read_state

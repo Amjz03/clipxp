@@ -362,3 +362,26 @@ n.show_capture("", str(shot)); assert n.title.text() == "Screenshot saved"
 n.show_capture("", str(shot)); assert n.title.text() == "2 captures saved"
 n.hide(); n.show_capture("", str(shot)); assert n.title.text() == "Screenshot saved", "a new notice starts over"
 print("notices: warnings with a fix, grouped captures PASS")
+
+# ---- 15) the bar's folder line and the storage total read the folder listing, with the same totals as before
+import os
+from clipxp import catalog, ui_menu, ui_viewer
+ctl = controller(); tot = Path(tempfile.mkdtemp())
+ctl.clips_dir, ctl.shots_dir = tot / "Tot", tot / "Tot shots"
+for rel, n in (("Tot/G/a.mp4", 1000), ("Tot/G/b.PNG", 2000), ("Tot/G/c.txt", 5000), ("Tot/G/Shared/d.mp4", 7000), ("Tot/.hid/e.mp4", 11000),
+               ("Tot/.thumbs/f.jpg", 13000), ("Tot/G/.thumbs/x/g.mp4", 17000), ("Tot shots/G/h.png", 19000)):
+    (tot / rel).parent.mkdir(parents=True, exist_ok=True); (tot / rel).write_bytes(b"x" * n)
+bar = ui_menu.Menu(ctl, ui_viewer.Viewer(ctl))
+bar.game = "G"
+listings, real_scandir = [], os.scandir
+with patch.object(Path, "stat", side_effect=AssertionError("asked about one file")), \
+        patch.object(os, "scandir", lambda p: (listings.append(p), real_scandir(p))[1]):
+    assert round(catalog.folder_size_gb(ctl.clips_dir) * 1024 ** 3) == 26000, "share copies count, thumbnails don't"
+    listings.clear()
+    assert bar._folder_info() == "This game: 3 captures · 21 KB", bar._folder_info()
+    assert len(listings) == 2
+    bar.game = "Nothing yet"; assert bar._folder_info() == ""
+    bar.game = "G"; listings.clear(); bar._game_info_at = -1e9
+    for _ in range(5): bar._on_focus(bar.shot_card)      # a held arrow key
+    assert bar.focus_info.text() == "This game: 3 captures · 21 KB" and len(listings) == 2, listings
+print("totals from the folder listing PASS")

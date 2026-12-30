@@ -94,6 +94,8 @@ class Controller(QtCore.QObject):
         self._lengths_file = self.thumbs_dir / "lengths.json"
         self._lengths_lock = threading.Lock()
         self._measured: dict[Path, float] = {}   # the file time a length loaded from disk was measured at
+        self._saved_times: dict[Path, tuple] = {}  # (file time, length) as saved, for one measured this run
+        self._away_lengths: dict[str, list] = {}   # lengths of clips on a drive that's unplugged now
         self.lengths: dict[Path, float | None] = self._load_lengths()
         self._warned: set[str] = set()
         self.last_storage: dict = {}
@@ -330,16 +332,23 @@ class Controller(QtCore.QObject):
         return t if t.exists() else None
 
     def _load_lengths(self) -> dict:
-        """Clip lengths measured before, still valid if the file hasn't changed since."""
+        """Clip lengths measured before, still valid if the file hasn't changed since. The scan just before
+        this already has the files' times; only a clip it doesn't know, or knows with another time, is asked for."""
         try:
             saved = json.loads(self._lengths_file.read_text(encoding="utf-8"))
         except Exception:
             return {}
+        away = [old for old in (Path(d) for d in self.cfg.get("library_dirs") or [] if d)
+                if not any(r == old or r in old.parents for r in self.roots)]
         lengths = {}
         for path, (mtime, seconds) in saved.items():
             p = Path(path)
+            seen = self._seen.get(p)
+            if not seen and any(old in p.parents for old in away) and not any(r in p.parents for r in self.roots):
+                self._away_lengths[path] = [mtime, seconds]     # kept as it is until the drive is back
+                continue
             try:
-                if p.stat().st_mtime == mtime:
+                if (seen and seen[0] == mtime) or p.stat().st_mtime == mtime:
                     lengths[p] = seconds
                     self._measured[p] = mtime
             except OSError:
@@ -348,13 +357,22 @@ class Controller(QtCore.QObject):
 
     def save_lengths(self):
         with self._lengths_lock:
-            data = {}
+            data = dict(self._away_lengths)
             for p, secs in list(self.lengths.items()):
-                try:   # the file's time when it was measured (now, for one measured this run)
-                    data[str(p)] = [self._measured.get(p) or p.stat().st_mtime, secs]
+                try:   # the file's time when it was measured (at the first save after it, for one measured this run)
+                    mtime = self._measured.get(p)
+                    if not mtime:
+                        known = self._saved_times.get(p)
+                        if known is None or known[1] != secs:
+                            known = self._saved_times[p] = (p.stat().st_mtime, secs)
+                        mtime = known[0]
+                    data[str(p)] = [mtime, secs]
                 except OSError:
                     pass
-            self._lengths_file.write_text(json.dumps(data), encoding="utf-8")
+            try:
+                preferences.write_atomic(self._lengths_file, json.dumps(data))
+            except OSError as e:      # they're only measured again: never a reason to report a saved clip as failed
+                runtime.log.warning("could not save the clip lengths: %s", e)
 
     def length_of(self, path: Path) -> float | None:
         """Cached clip length in seconds (None until known, or when the file changed since it was measured)."""

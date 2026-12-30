@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from pathlib import Path
+import os
 import time
 
 from . import capture_controller, catalog, input_devices, language, obs_client, ui_theme, ui_widgets, windows
@@ -30,6 +31,7 @@ class Menu(QtWidgets.QWidget):
         self.gallery = None          # set by main(); "All captures" opens it
         self.settings = None         # set by main()
         self.game = windows.DESKTOP
+        self._game_info, self._game_info_at = "", -1e9      # the corner's text about this game, and when it was counted
         self.picking = False
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(ui_theme.BAR_STYLE)
@@ -508,19 +510,24 @@ class Menu(QtWidgets.QWidget):
                 card.caption = self.ctl.title_of(path) or catalog.capture_kind(path)
                 card.when = catalog.time_ago(path.stat().st_mtime)
         self.empty_label.setVisible(not items)
-        self.focus_info.setText(self._folder_info())
+        self._game_info, self._game_info_at = self._folder_info(), time.monotonic()
+        self.focus_info.setText(self._game_info)
 
     def _folder_info(self) -> str:
         """What this game's folder holds, said in the corner while no capture is focused."""
         count = size = 0
         for root in {self.ctl.clips_dir, getattr(self.ctl, "shots_dir", self.ctl.clips_dir)}:
             try:
-                for f in (Path(root) / self.game).iterdir():
-                    if f.suffix.lower() in catalog.MEDIA_EXTS:
-                        count += 1
-                        size += catalog.file_size(f)
+                entries = list(os.scandir(Path(root) / self.game))
             except OSError:
-                pass
+                continue
+            for entry in entries:
+                if os.path.splitext(entry.name)[1].lower() in catalog.MEDIA_EXTS:
+                    count += 1
+                    try:
+                        size += entry.stat().st_size      # came with the listing on Windows
+                    except OSError:
+                        pass
         if not count:
             return ""
         return language.tr("This game: {n} captures · {size}", n=count, size=catalog.human_size(size))
@@ -530,7 +537,9 @@ class Menu(QtWidgets.QWidget):
             path = card.path
             self.focus_info.setText(f"{path.parent.name}  ·  {catalog.human_size(catalog.file_size(path))}")
         else:
-            self.focus_info.setText(self._folder_info())
+            if time.monotonic() - self._game_info_at > 1:     # just counted (the bar opening, a held arrow key): not again
+                self._game_info, self._game_info_at = self._folder_info(), time.monotonic()
+            self.focus_info.setText(self._game_info)
 
     def show_storage(self, info: dict):
         if info.get("over"):
