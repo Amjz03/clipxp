@@ -261,6 +261,35 @@ for _ in range(4):
     gallery.next_kind(); seen.append((gallery.kind, set(gallery.items)))
 assert seen == [("clips", {boss}), ("shots", {shot}), ("recordings", {rec}), ("all", {boss, shot, rec})], seen
 gallery.search.setText("boss"); gallery.close_gallery(); assert gallery.search.text() == ""
+
+# many captures: a change of the list asks the drive, and makes words, only for the tiles in view
+from clipxp import media
+many = ctl.clips_dir / "Many"
+many.mkdir()
+for i in range(400):
+    f = many / f"Clip_2026-01-01_{i:06d}_30s.mp4"
+    f.write_bytes(b"x"); ctl.lengths[f] = 30.0
+    (ctl.thumbs_dir / ctl.thumb_name(f)).write_bytes(b"x")
+new = many / "Clip_2026-01-02_30s.mp4"; new.write_bytes(b"x")          # no thumbnail or length yet
+old = many / "Clip_2026-01-01_000007_30s.mp4"; ctl._measured[old] = 1.0      # changed since it was measured
+made_for = []
+with patch.object(media, "make_thumb", lambda p, d: made_for.append(p)), patch.object(media, "media_duration", lambda p: 9.0):
+    gallery.open("Many"); app.processEvents()
+    assert wait(lambda: ctl.lengths.get(new) == ctl.lengths.get(old) == 9.0 and not gallery._making), "both are measured"
+    assert {new, old} <= set(made_for) and not {p for p in made_for if p.parent == many} - {new, old}, "and only those"
+    (ctl.thumbs_dir / ctl.thumb_name(new)).write_bytes(b"x"); ctl.save_lengths()
+    asked = []
+    for name, of in (("thumb", ctl), ("length_of", ctl), ("words", gallery)):
+        setattr(of, name, lambda p, real=getattr(of, name): (asked.append(p), real(p))[1])
+    def typed():      # a letter no title starts with, so every one is looked at
+        QtWidgets.QApplication.sendEvent(gallery.grid, QtGui.QKeyEvent(QtCore.QEvent.KeyPress, Qt.Key_Z, Qt.NoModifier, "z"))
+    for change in (gallery.refresh, lambda: gallery.search.setText("clip"), lambda: gallery.search.setText(""), typed):
+        asked.clear(); made_for.clear(); change(); app.processEvents()
+        assert len(gallery.items) == 401 and len(asked) < 200 and not made_for, (len(asked), made_for)
+head = gallery.model.index(0)
+assert gallery.current_path() == gallery.items[0] and not head.flags() and "401" in head.data(Qt.UserRole + 1)
+assert head.data() == "Today" and gallery.model.index(1).data().startswith("Clip"), "what a screen reader says"
+gallery.close_gallery()
 print("gallery search and Show PASS")
 
 # ---- 11) notices: an error isn't covered by a smaller notice, and the bar says it again once

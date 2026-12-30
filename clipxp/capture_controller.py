@@ -127,6 +127,7 @@ class Controller(QtCore.QObject):
         folder listing (no extra look at every file), and are kept for size_of / modified_of, so a
         gallery of thousands opens, sorts and moves without asking the drive again."""
         found: dict[Path, tuple[float, int]] = {}      # a dict: one folder may hold the other
+        known, paths = getattr(self, "_paths", {}), {}     # the last walk's: making a Path costs more than finding the file
         for root in self.roots:
             folders = [str(root)]
             while folders:
@@ -141,11 +142,12 @@ class Controller(QtCore.QObject):
                                 folders.append(entry.path)
                         elif os.path.splitext(entry.name)[1].lower() in catalog.MEDIA_EXTS:
                             st = entry.stat()
-                            found[Path(entry.path)] = (st.st_mtime, st.st_size)
+                            path = paths[entry.path] = known.get(entry.path) or Path(entry.path)
+                            found[path] = (st.st_mtime, st.st_size)
                     except OSError:
                         pass
-        self._seen = found
-        return sorted(found, key=lambda p: found[p][0], reverse=True)
+        self._seen, self._paths = found, paths
+        return [p for p, _ in sorted(found.items(), key=lambda item: item[1][0], reverse=True)]
 
     def size_of(self, path: Path) -> int:
         seen = getattr(self, "_seen", {}).get(path)
@@ -165,6 +167,9 @@ class Controller(QtCore.QObject):
 
     # ---- favorites (kept in state.json, relative to the clips folder)
     def _fav_key(self, path: Path) -> str:
+        whole, inside = str(path), str(self.clips_dir) + os.sep
+        if whole.startswith(inside):       # nearly always, and much quicker than relative_to
+            return whole[len(inside):]
         try:
             return str(path.relative_to(self.clips_dir))
         except ValueError:
@@ -177,8 +182,12 @@ class Controller(QtCore.QObject):
         return self._fav_key(path) in self.favorites()
 
     # ---- titles and notes (also in state.json; the file name never changes)
+    def all_meta(self) -> dict:
+        """Every title and note by _fav_key; only to read."""
+        return preferences.peek_state().get("meta", {})
+
     def meta(self, path: Path) -> dict:
-        return dict(preferences.peek_state().get("meta", {}).get(self._fav_key(path), {}))
+        return dict(self.all_meta().get(self._fav_key(path), {}))
 
     def title_of(self, path: Path) -> str | None:
         return self.meta(path).get("title")
@@ -325,9 +334,26 @@ class Controller(QtCore.QObject):
         self.recent = [p for p in self.recent if p.exists()]
         return self.recent
 
+    @staticmethod
+    def thumb_name(path: Path) -> str:
+        return hashlib.md5(str(path).encode()).hexdigest() + ".jpg"
+
     def thumb(self, path: Path) -> Path | None:
-        t = self.thumbs_dir / (hashlib.md5(str(path).encode()).hexdigest() + ".jpg")
+        t = self.thumbs_dir / self.thumb_name(path)
         return t if t.exists() else None
+
+    def not_ready(self, paths: list[Path]) -> list[Path]:
+        """Those with no thumbnail or length yet, going by one listing of the thumbnails and the times
+        all_captures read. thumb and length_of ask the drive, for one capture."""
+        try:
+            thumbs = set(os.listdir(self.thumbs_dir))
+        except OSError:
+            thumbs = set()
+
+        def ready(p: Path) -> bool:
+            return self.thumb_name(p) in thumbs and (p.suffix.lower() == ".png" or (
+                self.lengths.get(p) is not None and self._measured.get(p) in (None, self.modified_of(p))))
+        return [p for p in paths if not ready(p)]
 
     def _load_lengths(self) -> dict:
         """Clip lengths measured before, still valid if the file hasn't changed since."""
