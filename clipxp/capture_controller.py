@@ -108,9 +108,12 @@ class Controller(QtCore.QObject):
             return
         try:
             fixed = False
+            # only what's there now can be grey; every other clip would start ffprobe for nothing
+            made = {f.stem for folder in (self.thumbs_dir, self.previews_dir) for f in folder.iterdir()}
             for p in self.all_captures():
-                if media.is_hdr(p):
-                    (self.thumbs_dir / (hashlib.md5(str(p).encode()).hexdigest() + ".jpg")).unlink(missing_ok=True)
+                name = hashlib.md5(str(p).encode()).hexdigest()
+                if name in made and media.is_hdr(p):
+                    (self.thumbs_dir / (name + ".jpg")).unlink(missing_ok=True)
                     self.preview_path(p).unlink(missing_ok=True)
                     media.make_thumb(p, self.thumbs_dir)
                     fixed = True

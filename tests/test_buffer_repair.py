@@ -176,3 +176,25 @@ with patch.object(media, "find_tool", lambda name: name), patch.object(media, "i
     assert media.make_thumb(clip, thumbs) == final and seen == [False]
 assert final.read_bytes() == b"whole" and list(thumbs.iterdir()) == [final], list(thumbs.iterdir())
 print("no half thumbnails PASS")
+
+# ---- making the grey HDR thumbnails again asks FFmpeg only about captures that have a thumbnail or preview
+preferences.STATE_PATH = Path(tempfile.mkdtemp()) / "state.json"
+clips = Path(tempfile.mkdtemp())
+with patch.object(capture_controller.Controller, "_remake_hdr_thumbs"):
+    c = capture_controller.Controller(dict(preferences.DEFAULTS, clips_dir=str(clips)))
+(clips / "Game").mkdir()
+old = [clips / "Game" / f"Clip_{i}.mp4" for i in range(40)]
+for p in old: p.write_bytes(b"x")
+jpg = lambda p: c.thumbs_dir / (hashlib.md5(str(p).encode()).hexdigest() + ".jpg")
+for p in (old[3], old[7]): jpg(p).write_bytes(b"grey")
+c.preview_path(old[5]).write_bytes(b"grey")
+asked, remade, told = [], [], []
+c.library_changed.connect(lambda: told.append(1))
+with patch.object(media, "is_hdr", lambda p: asked.append(p) or p != old[7]), \
+        patch.object(media, "make_thumb", lambda p, d: remade.append(p)):
+    c._remake_hdr_thumbs()
+    assert sorted(asked) == sorted([old[3], old[5], old[7]]) and sorted(remade) == sorted([old[3], old[5]]), (asked, remade)
+    assert not jpg(old[3]).exists() and jpg(old[7]).exists() and not c.preview_path(old[5]).exists() and told == [1]
+    c._remake_hdr_thumbs()
+    assert len(asked) == 3, "once per clips folder"
+print("HDR thumbnails: only those made before are looked at PASS")
