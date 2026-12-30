@@ -26,6 +26,7 @@ from urllib.parse import quote
 from . import language, media, runtime, version
 
 LIFETIME_S = 30 * 60
+IDLE_S = 15                                      # an open connection that asks for nothing more is closed
 TYPES = {".mp4": "video/mp4", ".mkv": "video/x-matroska", ".mov": "video/quicktime", ".png": "image/png", ".jpg": "image/jpeg"}
 
 
@@ -225,14 +226,23 @@ class PhoneLink:
         link = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"        # Chrome only resumes a dropped download from 1.1 (and with an ETag)
+            timeout = IDLE_S
+            disable_nagle_algorithm = True       # a short reply on an open connection isn't held back
+
             def log_message(self, *_):     # quiet: the app's log isn't for every request
                 pass
 
             def do_GET(self):
+                self.connection.settimeout(None)     # only waiting for a request is timed: a paused player isn't cut
+                self.answer()
+                self.connection.settimeout(IDLE_S)
+
+            def answer(self):
                 link.last = time.monotonic()
                 route, _, query = self.path.partition("?")
                 if link.server is None:          # the panel closed (or 30 minutes): an open connection gets nothing
-                    self.send_error(410)
+                    link.gone(self)
                     return
                 if route == f"/{link.token}":
                     body = link.page().encode("utf-8")
@@ -326,21 +336,35 @@ background:#fff;color:#0b0d12;font-weight:800;font-size:19px;text-decoration:non
 <script>var v=document.querySelector("video");if(v){{v.addEventListener("error",function(){{document.getElementById("cant").hidden=false}});
 document.querySelector(".dl").addEventListener("click",function(){{v.pause()}})}}</script></body></html>"""
 
+    def gone(self, h: BaseHTTPRequestHandler):
+        """The link ended: nothing but the status, and the connection closes."""
+        h.send_response(410)
+        h.send_header("Content-Length", "0")
+        h.send_header("Connection", "close")
+        h.end_headers()
+
     def send_file(self, h: BaseHTTPRequestHandler, download: bool = False):
         """The file as it is, with byte ranges (the phone's player reads it in pieces); as a download when asked."""
         self.ready.wait(300)
         if self.server is None:                  # ended while the copy was made
-            h.send_error(410)
+            self.gone(h)
             return
         if not self.made.is_set():
             if download and not h.headers.get("Range"):
                 self._stream(h)                  # the download keeps pace with the copy
                 return
             self.made.wait()                     # the player (byte ranges) needs the whole file
-        size = self.path.stat().st_size
+        with self.path.open("rb") as f:          # opened first: the headers are about the very bytes that follow
+            self._send_open(h, f, download)
+
+    def _send_open(self, h: BaseHTTPRequestHandler, f, download: bool):
+        stat = os.fstat(f.fileno())
+        size = stat.st_size
+        etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
         start, end = 0, size - 1
         rng = h.headers.get("Range", "")
-        if rng.startswith("bytes="):
+        # a resumed download names the file it has the start of: if that's not this one, it gets all of this one
+        if rng.startswith("bytes=") and h.headers.get("If-Range", etag) == etag:
             a, _, b = rng[6:].split(",")[0].strip().partition("-")
             if a:
                 start, end = int(a), int(b) if b else size - 1
@@ -350,6 +374,7 @@ document.querySelector(".dl").addEventListener("click",function(){{v.pause()}})}
             if start > end:
                 h.send_response(416)
                 h.send_header("Content-Range", f"bytes */{size}")
+                h.send_header("Content-Length", "0")
                 h.end_headers()
                 return
             h.send_response(206)
@@ -358,6 +383,7 @@ document.querySelector(".dl").addEventListener("click",function(){{v.pause()}})}
             h.send_response(200)
         h.send_header("Content-Type", TYPES.get(self.path.suffix.lower(), "application/octet-stream"))
         h.send_header("Accept-Ranges", "bytes")
+        h.send_header("ETag", etag)
         h.send_header("Content-Length", str(end - start + 1))
         if download:
             name = self.source.name                  # HTTP headers are Latin-1: an Arabic name goes as UTF-8
@@ -365,18 +391,18 @@ document.querySelector(".dl").addEventListener("click",function(){{v.pause()}})}
             h.send_header("Content-Disposition", f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}")
         h.end_headers()
         try:
-            with self.path.open("rb") as f:
-                f.seek(start)
-                left = end - start + 1
-                while left > 0:
-                    chunk = f.read(min(1 << 20, left))
-                    if not chunk:
-                        break
-                    h.wfile.write(chunk)
-                    left -= len(chunk)
-                    self.last = time.monotonic()    # still downloading: the link stays up
-        except (BrokenPipeError, ConnectionResetError):
-            pass                             # the phone stopped reading (it seeks with new ranges)
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk or self.server is None:   # the file got shorter, or the link ended: cut, never short
+                    h.close_connection = True
+                    break
+                h.wfile.write(chunk)
+                left -= len(chunk)
+                self.last = time.monotonic()    # still downloading: the link stays up
+        except ConnectionError:
+            h.close_connection = True        # the phone stopped reading (it seeks with new ranges)
 
     def _stream(self, h: BaseHTTPRequestHandler):
         """The phone's copy while it's made, as it grows (chunked: its size isn't known yet). If the copy fails or
@@ -385,12 +411,11 @@ document.querySelector(".dl").addEventListener("click",function(){{v.pause()}})}
         path = self.path
         name = self.source.name
         plain = name.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
-        h.protocol_version = "HTTP/1.1"          # chunked needs it; the connection closes after
-        h.close_connection = True
         h.send_response(200)
         h.send_header("Content-Type", TYPES.get(path.suffix.lower(), "application/octet-stream"))
         h.send_header("Content-Disposition", f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}")
         h.send_header("Transfer-Encoding", "chunked")
+        h.send_header("Connection", "close")     # cut without the last chunk is how a failed copy shows
         h.send_header("Cache-Control", "no-store")
         h.end_headers()
         sent = 0

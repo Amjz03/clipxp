@@ -33,6 +33,41 @@ try:
     raise AssertionError("only this capture's link is served")
 except urllib.error.HTTPError as e:
     assert e.code == 404
+# a dropped download goes on where it stopped: Chrome asks for the rest only from HTTP/1.1 with an ETag, and gets
+# all of the file if it's no longer the one it has the start of. Every answer leaves the connection usable.
+import http.client
+conn = http.client.HTTPConnection(link.url.split("/")[2], timeout=5)
+def ask(path="/file?dl=1", **h):
+    conn.request("GET", "/" + link.token + path, headers={k.replace("_", "-"): v for k, v in h.items()})
+    r = conn.getresponse()
+    return r, r.read()
+r, body = ask()
+sock, tag = conn.sock, r.headers["ETag"]
+assert r.version == 11 and tag and not tag.startswith("W/") and body == data, r.headers
+r, body = ask(Range="bytes=900000-", If_Range=tag)
+assert r.status == 206 and body == data[900000:], "only the rest"
+r, body = ask(Range="bytes=0-1")
+assert r.status == 206 and body == data[:2], "an iPhone's player asks this first"
+r, body = ask(Range=f"bytes={len(data)}-")
+assert r.status == 416 and r.headers["Content-Length"] == "0" and not body
+assert ask("")[0].status == 200 and conn.sock is sock, "one connection for all of them"
+other = data[::-1]                       # the same size, written again
+time.sleep(0.05); clip.write_bytes(other)
+r, body = ask(Range="bytes=900000-", If_Range=tag)
+assert r.status == 200 and body == other, "another file: from its start, never two halves"
+clip.write_bytes(data)
+conn.close()
+# the file gets shorter while it's sent: the download is cut, not left waiting for the rest
+real_stat = phone_link.os.fstat
+phone_link.os.fstat = lambda fd: type("S", (), {"st_size": len(data) + 1000, "st_mtime_ns": 1})()
+try:
+    get("/file").read(); raise AssertionError("a short file must not look whole")
+except http.client.IncompleteRead as e:
+    assert e.partial == data
+phone_link.os.fstat = real_stat
+# an open connection that asks for nothing more doesn't hold a thread for long
+assert link.server.RequestHandlerClass.timeout == phone_link.IDLE_S <= 30
+print("resume PASS")
 # an Arabic file name: HTTP headers are Latin-1, so the name goes as filename* (UTF-8) with a plain fallback
 ar = tmp / "Red Dead Redemption 2" / "لقطة.mp4"
 ar.write_bytes(b"x" * 18)
@@ -60,6 +95,15 @@ try:
     get("", ); raise AssertionError("the link stops when the panel closes")
 except (urllib.error.URLError, ConnectionError, OSError):
     pass
+# ...and a download still running when the link ends is cut there
+big = tmp / "Red Dead Redemption 2" / "big.mp4"; big.write_bytes(data * 40)
+ending = phone_link.PhoneLink(big, host="127.0.0.1")
+r = urllib.request.urlopen(ending.url + "/file?dl=1", timeout=5); r.read(1000); ending.stop()
+try:
+    r.read(); raise AssertionError("nothing is served after the link ended")
+except (http.client.IncompleteRead, ConnectionError):
+    pass
+big.unlink()
 print("stops PASS")
 
 # in the viewer: Share / Export -> To your phone shows the code and the notes; Esc puts it away, the link keeps working
