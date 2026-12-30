@@ -4,7 +4,6 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from pathlib import Path
-import hashlib
 import threading
 import time
 
@@ -42,6 +41,7 @@ class Viewer(QtWidgets.QWidget):
         self.items: list[Path] = []
         self.index = 0
         self.trimming = False
+        self._strip_job = None
         self.sharing = False
         self.editing = False
         self.sounding = False                    # the Sound panel: voice and game levels of this clip
@@ -510,6 +510,7 @@ class Viewer(QtWidgets.QWidget):
                 back()
 
     def close_viewer(self):
+        self._strip_job = None
         self.phone_panel.close_panel()
         self._release()
         self.image.clear()       # a screenshot fitted to the screen: up to 15 MB
@@ -740,16 +741,28 @@ class Viewer(QtWidgets.QWidget):
         self._set_trimming(True)
         self._trim_labels()
         src, slots = self.current, self.timeline.slots
-        tag = hashlib.md5(str(src).encode()).hexdigest()
         self._frame_ms = 1000 / 60       # until the clip's own frame rate is read (below)
+        job = self._strip_job = object()     # leaving Trim (or this clip) ends it: no more pictures are made
 
-        def run():  # filmstrip frames, filled in as they arrive
+        def run():  # filmstrip frames: the ones kept from last time at once, the others filled in as they arrive
+            try:
+                pictures = self.ctl.strip_pictures(src, duration, slots)
+            except OSError:
+                runtime.log.exception("no place for the filmstrip of %s", src.name)
+                pictures = []
+            missing = []
+            for i, out in enumerate(pictures):
+                if media.whole_jpg(out):
+                    runtime.safe_emit(self.frame_ready, str(src), i, str(out))
+                else:
+                    missing.append((i, out))
             fps = media.frame_rate(src)
             if fps > 0 and self.trimming and self.current == src:
                 self._frame_ms = 1000 / fps
-            for i in range(slots):
-                out = self.ctl.thumbs_dir / f"strip_{tag}_{i}.jpg"
-                if media.filmstrip_frame(src, int(duration * (i + 0.5) / slots), out):
+            for i, out in missing:
+                if self._strip_job is not job:
+                    return
+                if media.filmstrip_frame(src, int(duration * (i + 0.5) / slots), out) and self._strip_job is job:
                     runtime.safe_emit(self.frame_ready, str(src), i, str(out))
         threading.Thread(target=run, daemon=True).start()
 
@@ -762,6 +775,7 @@ class Viewer(QtWidgets.QWidget):
 
     def _set_trimming(self, on: bool):
         self.trimming = on
+        self._strip_job = None
         self._sync()
         if not on:
             self._pick_focus()

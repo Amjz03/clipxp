@@ -18,6 +18,9 @@ from . import catalog, engine, language, media, obs_client, preferences, runtime
 
 # ---------------------------------------------------------------- logic
 
+KEEP_STRIPS = 50        # clips whose Trim pictures are kept (about 50 KB each)
+
+
 class Controller(QtCore.QObject):
     toast = QtCore.Signal(str, str)        # text, kind: info / ok / error
     captured = QtCore.Signal(str, str)     # detail line, path of the new capture
@@ -121,6 +124,37 @@ class Controller(QtCore.QObject):
 
     def preview_path(self, path: Path) -> Path:
         return self.previews_dir / (hashlib.md5(str(path).encode()).hexdigest() + ".mp4")
+
+    def strip_folder(self, path: Path) -> Path:
+        return self.thumbs_dir / "strips" / hashlib.md5(str(path).encode()).hexdigest()
+
+    def strip_pictures(self, path: Path, duration: int, slots: int) -> list[Path]:
+        """Where Trim's filmstrip pictures of this clip go, some or all there from last time. Their names carry
+        the file's time and size and the length their places come from, so a changed clip never shows old ones
+        (a sound change keeps the file's time but not its size). Kept for the last KEEP_STRIPS clips."""
+        st, folder = path.stat(), self.strip_folder(path)
+        key = hashlib.md5(f"{st.st_mtime_ns} {st.st_size} {duration} {slots} {media.TO_SDR}".encode()).hexdigest()[:12]
+        if not folder.exists():
+            first = not folder.parent.exists()
+            folder.mkdir(parents=True, exist_ok=True)
+            threading.Thread(target=self._tidy_strips, args=(first,), daemon=True).start()   # the pictures don't wait for it
+        for old in folder.iterdir():
+            if not old.name.startswith(key):
+                try:
+                    old.unlink()
+                except OSError:      # still being written by a Trim just left
+                    pass
+        return [folder / f"{key}_{i}.jpg" for i in range(slots)]
+
+    def _tidy_strips(self, first: bool):
+        try:
+            for old in sorted((self.thumbs_dir / "strips").iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)[KEEP_STRIPS:]:
+                shutil.rmtree(old, ignore_errors=True)
+            if first:        # until 0.0.55 they lay between the thumbnails, for every clip ever trimmed
+                for old in self.thumbs_dir.glob("strip_*.jpg"):
+                    old.unlink(missing_ok=True)
+        except OSError:      # a folder just deleted, a file in use
+            runtime.log.info("could not tidy the filmstrip pictures", exc_info=True)
 
     def all_captures(self) -> list[Path]:
         """Every capture, newest first. One walk of the folders: each file's time and size come with the
@@ -413,6 +447,7 @@ class Controller(QtCore.QObject):
                 if t := self.thumb(p):
                     t.unlink(missing_ok=True)
                 self.preview_path(p).unlink(missing_ok=True)
+                shutil.rmtree(self.strip_folder(p), ignore_errors=True)
                 self.lengths.pop(p, None)
                 self._measured.pop(p, None)
         except Exception:

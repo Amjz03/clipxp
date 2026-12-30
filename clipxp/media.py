@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 from . import language, runtime
@@ -238,13 +239,29 @@ def make_preview(src: Path, out: Path, on_progress=None) -> bool:
     return False
 
 
+def whole_jpg(path: Path) -> bool:
+    """A picture written to its end (not cut short by a full drive, a crash or the power going)."""
+    try:
+        return path.read_bytes()[-2:] == b"\xff\xd9"
+    except OSError:
+        return False
+
+
 def filmstrip_frame(src: Path, at_ms: int, out: Path) -> bool:
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         return False
+    tmp = out.with_name(f"part_{threading.get_ident()}_{out.name}")   # this request's own; out is only ever a whole picture
     run_quiet([ffmpeg, "-y", "-v", "error", "-ss", f"{at_ms / 1000:.3f}", "-i", str(src),
-               "-frames:v", "1", "-vf", sdr_filter(src, "scale=-2:90"), "-q:v", "5", str(out)])
-    return out.exists()
+               "-frames:v", "1", "-vf", sdr_filter(src, "scale=-2:90"), "-q:v", "5", str(tmp)])
+    try:
+        if whole_jpg(tmp):
+            os.replace(tmp, out)
+        else:
+            tmp.unlink(missing_ok=True)
+    except OSError:      # the clip was deleted meanwhile, or the picture is open
+        pass
+    return whole_jpg(out)
 
 
 def buffer_frame(src: Path, at_s: float, out: Path, height: int = 360) -> bool:

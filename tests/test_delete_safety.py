@@ -1,6 +1,10 @@
 """Recycling failures must preserve captures, metadata and truthful UI outcomes."""
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -128,3 +132,91 @@ with tempfile.TemporaryDirectory() as folder:
             kernel.CloseHandle(handle)
         assert clip.read_bytes() == b"original"
         print("Windows QFile.moveToTrash locked disposable file preserves bytes PASS")
+
+# Trim's filmstrip pictures: made once per clip, never a wrong or half-written one, gone with the clip.
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    preferences.STATE_PATH = root / "state.json"
+    with patch.object(capture_controller.Controller, "_remake_hdr_thumbs"):
+        ctl = capture_controller.Controller(dict(preferences.DEFAULTS, clips_dir=str(root / "Clips")))
+    ctl.check_storage = lambda: None
+    clip = ctl.clips_dir / "Clip_test.mp4"
+    clip.write_bytes(b"first")
+    old_kind = ctl.thumbs_dir / "strip_0123_4.jpg"; old_kind.write_bytes(b"old")
+    made, whole, during = [], [True], [lambda: None]
+
+    def fake_run(cmd):     # ffmpeg: a "picture" that says which clip and which moment it shows
+        if cmd[0] == "ffmpeg":
+            made.append(cmd[cmd.index("-ss") + 1])
+            during[0]()
+            Path(cmd[-1]).write_bytes(clip.read_bytes() + b" " + made[-1].encode() + (b"\xff\xd9" if whole[0] else b""))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    class Player:
+        length = 12000
+        def duration(self): return self.length
+        def position(self): return 0
+        def __getattr__(self, name): return lambda *a: None
+
+    v = ui_viewer.Viewer(ctl)
+    v.items, v.player, v.video = [clip], Player(), QtWidgets.QWidget()
+    v.stage.addWidget(v.video); v.stage.setCurrentWidget(v.video)
+    shown = {}
+    v.timeline.set_frame = lambda i, path: shown.__setitem__(i, Path(path).read_bytes())
+
+    def settle():
+        while any(t.name.endswith(("(run)", "(_tidy_strips)")) for t in threading.enumerate()):
+            time.sleep(0.005)
+        app.processEvents()
+
+    def trim():
+        """Opens Trim, waits for its pictures and leaves: how many were made. All 12 must be the clip's own."""
+        made.clear(); shown.clear()
+        v.enter_trim(); settle()
+        ms = v.player.length
+        assert shown == {i: clip.read_bytes() + f" {int(ms * (i + 0.5) / 12) / 1000:.3f}".encode() + b"\xff\xd9" for i in range(12)}, shown
+        v.exit_trim()
+        return len(made)
+
+    with patch.object(media, "find_tool", side_effect=lambda name: name), patch.object(media, "run_quiet", side_effect=fake_run):
+        assert (trim(), trim()) == (12, 0) and not old_kind.exists()
+        st = clip.stat()
+        clip.write_bytes(b"changed, same file time"); os.utime(clip, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert (trim(), trim()) == (12, 0)
+        v.player.length = 9000
+        assert (trim(), trim()) == (12, 0)
+        strips = ctl.strip_folder(clip)
+        assert len(list(strips.iterdir())) == 12, "the changed clip's old pictures are gone"
+        print("filmstrip reused, never for a changed clip PASS")
+
+        next(strips.glob("*_3.jpg")).write_bytes(b"cut sho"); (strips / "part_1_x.jpg").write_bytes(b"left by a crash")
+        assert (trim(), trim()) == (1, 0) and len(list(strips.iterdir())) == 12
+        shutil.rmtree(strips); whole[0] = False; made.clear(); shown.clear()
+        v.enter_trim(); settle(); v.exit_trim()
+        assert len(made) == 12 and not shown and not list(strips.iterdir()), "half a picture is never shown or kept"
+        whole[0] = True
+        print("half-written filmstrip pictures made again PASS")
+
+        for leave in (v.exit_trim, v.close_viewer):      # leaving during the third picture: no fourth
+            shutil.rmtree(strips); made.clear()
+            during[0] = lambda: len(made) == 3 and gone.wait(5)
+            gone = threading.Event()
+            v.enter_trim()
+            while len(made) < 3:
+                time.sleep(0.002)
+            leave(); gone.set(); settle()
+            assert len(made) == 3, made
+            during[0] = lambda: None
+            assert (trim(), trim()) == (9, 0)
+        print("leaving Trim stops the rest PASS")
+
+        with patch.object(QtCore.QFile, "moveToTrash", return_value=True):
+            assert ctl.delete(clip) and not strips.exists()
+        for i in range(capture_controller.KEEP_STRIPS + 5):
+            other = ctl.clips_dir / f"Clip_{i}.mp4"; other.write_bytes(b"x")
+            ctl.strip_pictures(other, 9000, 12); settle()
+            os.utime(ctl.strip_folder(other), (i + 1, i + 1))
+        ctl.strip_pictures(clip, 9000, 12); settle()
+        assert len(list(strips.parent.iterdir())) == capture_controller.KEEP_STRIPS and strips.exists()
+        assert ctl.strip_folder(other).exists() and not ctl.strip_folder(ctl.clips_dir / "Clip_0.mp4").exists()
+        print("filmstrip pictures go with the clip, and stay bounded PASS")
