@@ -1,7 +1,7 @@
 """Saving can't lose what was saved: one Stop at a time, a name nothing else has, no pruning while a save joins,
 a failed join removes only its own file, state changes at once all stay, a write that breaks leaves the old
 file, an OBS that can't say whether it streams isn't restarted, and a screenshot that never came isn't "saved"."""
-import os, sys, threading, time, tempfile, json
+import os, subprocess, sys, threading, time, tempfile, json
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
@@ -143,6 +143,28 @@ except RuntimeError as e:
     assert "10 MB" in str(e) and not over.exists(), e
 (media.run_ffmpeg, media.media_duration, media.video_height, media.audio_tracks, media.has_encoder, media.sdr_filter) = real
 print("over the size limit fails PASS")
+
+# ---- a copy that comes out over the limit isn't used: the clip is encoded; the voice's track is never picked
+info = {"streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "profile": "High", "level": 42, "pix_fmt": "yuv420p",
+                     "width": 1920, "height": 1080, "avg_frame_rate": "60/1", "bit_rate": "1000000"}]
+        + [{"index": i, "codec_type": "audio", "codec_name": "aac", "profile": "LC", "channels": 2, "bit_rate": "160000"} for i in (1, 2, 3)],
+        "packets": [{"stream_index": 0, "pts_time": "0.05", "flags": "K__"}], "format": {"duration": "30.0", "start_time": "0.0"}}
+runs, copy_mb = [], [4]
+def fake(cmd):
+    runs.append(cmd)
+    if cmd[0] == "ffmpeg":
+        Path(cmd[-1]).write_bytes(b"\0" * (copy_mb[0] * 1024 * 1024))
+    return subprocess.CompletedProcess(cmd, 0, json.dumps(info), "")
+with patch.object(media, "find_tool", lambda n: n), patch.object(media, "run_quiet", fake):
+    assert media.share_copy(src, over, 10, True) == 4 and runs[-1][runs[-1].index("0:v:0") + 2] == "0:a:1?", runs[-1]
+    assert media.share_copy(src, over, 10, False) == 4 and "0:a:0?" in runs[-1]
+    copy_mb[0] = 11
+    assert media.share_copy(src, over, 10, False) is None and not over.exists()
+    runs.clear(); info["streams"][0]["bit_rate"] = "9000000"
+    assert media.share_copy(src, over, 10, False) is None and len(runs) == 1, "a clip that can't fit isn't written first"
+    info["streams"][0]["bit_rate"] = "1000000"; del info["streams"][3]
+    assert media.share_copy(src, over, 10, True) is None, "no track without the voice"
+print("share copy decision PASS")
 
 # ---- QA08-003: two clips with one title make two share copies
 other = src.with_name("Clip_2026-10-27_11-00-00_30s.mp4"); other.write_bytes(b"w")

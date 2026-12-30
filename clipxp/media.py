@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import json
 import math
 import os
 import shutil
@@ -323,12 +324,72 @@ def share_plan(seconds: float, size_mb: int | None, src_height: int) -> dict:
             "video_kbps": video, "audio_kbps": audio}
 
 
+def share_copy(src: Path, out: Path, size_mb: int, without_voice: bool) -> float | None:
+    """The clip's own picture, without re-encoding, when it already is what an export would make: H.264
+    8-bit in normal colours, up to 1080p60, under the limit. Returns its size in MB, or None: re-encode."""
+    ffmpeg, ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
+    if not ffmpeg or not ffprobe:
+        return None
+    r = run_quiet([ffprobe, "-v", "error", "-read_intervals", "%+#50", "-show_entries",
+                   "stream=index,codec_type,codec_name,profile,level,pix_fmt,width,height,field_order,avg_frame_rate,"
+                   "sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,channels,bit_rate"
+                   ":stream_side_data=rotation:format=duration,start_time:packet=stream_index,pts_time,flags", "-of", "json", str(src)])
+    try:
+        info = json.loads(r.stdout)
+        streams = info["streams"]
+        v = next(s for s in streams if s["codec_type"] == "video")
+        sound = [s for s in streams if s["codec_type"] == "audio"]
+        first = next(p for p in info["packets"] if p["stream_index"] == v["index"])
+        num, _, den = v["avg_frame_rate"].partition("/")
+        if not (v["codec_name"] == "h264" and v["profile"] in ("Constrained Baseline", "Main", "High")
+                and v["pix_fmt"] == "yuv420p" and 0 < v["level"] <= 42 and v["width"] <= 1920 and v["height"] <= 1080
+                and 0 < float(num) / float(den) < 60.5 and v.get("field_order", "progressive") in ("progressive", "unknown")
+                and v.get("sample_aspect_ratio", "1:1") in ("1:1", "0:1", "N/A") and v.get("color_range", "tv") in ("tv", "unknown")
+                and all(v.get(k, "bt709") in ("bt709", "unknown") for k in ("color_space", "color_transfer", "color_primaries"))
+                and not any(d.get("rotation") for d in v.get("side_data_list", []))
+                # starts on a full picture, with nothing before it that players hide (a cut made by an edit list)
+                and "K" in first["flags"] and "D" not in first["flags"] and float(first["pts_time"]) >= 0):
+            return None
+        lead = float(first["pts_time"]) - float(info["format"]["start_time"])   # sound before the first picture
+        if not 0 <= lead < 0.2:
+            return None
+        if without_voice and len(sound) < 3:
+            return None
+        track = 1 if without_voice else 0        # as in export_for_share: 2 = game only
+        a = sound[track] if sound else None
+        # a clip that can't fit isn't written first (the other sound tracks stay behind, so not the file's size)
+        kept = [s for s in (v, a) if s]
+        need = (sum(int(s["bit_rate"]) for s in kept) * float(info["format"]["duration"]) / 8
+                if all("bit_rate" in s for s in kept) else src.stat().st_size)
+        if need > size_mb * 1024 * 1024:
+            return None
+    except (ValueError, KeyError, TypeError, ZeroDivisionError, StopIteration):
+        return None                              # can't tell: re-encode
+    same = a and a["codec_name"] == "aac" and a.get("profile") == "LC" and a.get("channels") == 2
+    # a clip cut without re-encoding has a few hundredths of a second of sound before its first picture: the
+    # picture starts at 0 and that sound is skipped (both move alike), so no player begins with a black moment
+    r = run_quiet([ffmpeg, "-y", "-v", "error", "-i", str(src), "-map", "0:v:0", "-map", f"0:a:{track}?", "-c:v", "copy",
+                   "-bsf:v", "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS",
+                   *(["-bsf:a", f"setts=pts=PTS-{lead:.6f}/TB:dts=DTS-{lead:.6f}/TB"] if a and lead else []),
+                   *(["-c:a", "copy"] if same else ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]),
+                   "-movflags", "+faststart", str(out)])
+    if r.returncode == 0 and out.exists():
+        size = out.stat().st_size / 1024 / 1024
+        if 0 < size <= size_mb:
+            return size
+    out.unlink(missing_ok=True)
+    return None
+
+
 def export_for_share(src: Path, out: Path, size_mb: int | None, without_voice: bool,
                      on_progress=None) -> float:
-    """Re-encodes to H.264/AAC MP4 (plays everywhere). Returns the file size in MB."""
+    """An H.264/AAC MP4 (plays everywhere), re-encoded unless the clip already is one that fits.
+    Returns the file size in MB."""
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise FileNotFoundError("ffmpeg is not installed")
+    if size_mb is not None and (size := share_copy(src, out, size_mb, without_voice)) is not None:
+        return size
     seconds = media_duration(src) or 1
     plan = share_plan(seconds, size_mb, video_height(src))
     # track 1 = everything; with a separate voice track OBS writes 2 = game only, 3 = mic only
