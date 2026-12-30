@@ -38,6 +38,52 @@ novoice = root / "nv.mp4"; media.export_for_share(clip, novoice, 50, True)
 print("mean dB with voice track:", mean_db(phone), "| game only:", mean_db(novoice))
 print("share export PASS")
 
+# a clip that already plays everywhere and fits is copied, not re-encoded; anything else is encoded as before
+def make(name, size="1280x720", rate=60, venc=("-pix_fmt", "yuv420p"), aenc=("-c:a", "aac", "-ac", "2"), secs=4):
+    p = root / name     # 1 = game (440 Hz) + voice (1500 Hz), 2 = game, 3 = voice
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}",
+                    "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*440*t)+0.3*sin(2*PI*1500*t):s=48000",
+                    "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*440*t):s=48000", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*1500*t):s=48000",
+                    "-t", str(secs), "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "4M",
+                    "-g", str(rate), *venc, *aenc, str(p)], check=True)
+    return p
+def voice_db(path):
+    r = subprocess.run(["ffmpeg", "-i", str(path), "-map", "0:a:0", "-af", "highpass=f=1300:p=2,highpass=f=1300:p=2,highpass=f=1300:p=2,volumedetect",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    return float(re.search(r"mean_volume: (-?[\d.]+)", r.stderr).group(1))
+def frames_md5(path):
+    return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "md5", "-"],
+                          capture_output=True, text=True).stdout
+encodes = []; real_run, real_enc = media.run_ffmpeg, media.has_encoder
+media.has_encoder = lambda n: False     # one try per encode, and the trim's lossless cut
+media.run_ffmpeg = lambda *a, **k: (encodes.append(1), real_run(*a, **k))[1]
+def share(src, mb=50, nv=False):
+    encodes.clear(); o = root / "share.mp4"; mbs = media.export_for_share(src, o, mb, nv)
+    assert abs(mbs - o.stat().st_size / 1024 / 1024) < 0.001 and mbs <= (mb or 1e9) and media.audio_tracks(o) == 1
+    data = o.read_bytes(); assert data.index(b"moov") < data.index(b"mdat"), "+faststart"
+    return len(encodes), o
+fits = make("fits.mp4")
+n, o = share(fits); assert n == 0 and frames_md5(o) == frames_md5(fits) and voice_db(o) > -25, (n, voice_db(o))
+n, o = share(fits, nv=True); assert n == 0 and voice_db(o) < -45, ("the voice got through", n, voice_db(o))
+assert share(fits, mb=1)[0] >= 1 and share(fits, mb=None)[0] == 1, "too big for the limit, or for the phone: encoded"
+n, o = share(make("pcm.mov", aenc=("-c:a", "pcm_s16le", "-ac", "2")), nv=True); assert n == 0 and voice_db(o) < -45   # only its sound is encoded
+for name, kw in (("big.mp4", {"size": "2560x1440"}), ("fast.mp4", {"rate": 120}), ("ten.mp4", {"venc": ("-pix_fmt", "yuv420p10le")}),
+                 ("444.mp4", {"venc": ("-pix_fmt", "yuv444p")}), ("full.mp4", {"venc": ("-pix_fmt", "yuvj420p")}),
+                 ("hevc.mp4", {"venc": ("-c:v", "libx265", "-pix_fmt", "yuv420p", "-x265-params", "log-level=error")}),
+                 ("pq.mp4", {"venc": ("-pix_fmt", "yuv420p", "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc")})):
+    assert share(make(name, secs=1, **kw))[0] == 1, f"{name} has to be encoded"
+turned = root / "turned.mp4"; subprocess.run(["ffmpeg", "-v", "error", "-y", "-display_rotation", "90", "-i", str(fits), "-map", "0", "-c", "copy", str(turned)], check=True)
+assert share(turned)[0] == 1, "a turned video has to be encoded"
+# clips cut on a keyframe (a save, the lossless trim): the copy starts with its picture at 0, in step with the sound
+cut = root / "cut.mp4"; media.join([fits, fits], 1.4, cut)
+trimmed = root / "trimmed.mp4"; assert media.trim_clip(cut, 1300, 4200, trimmed) == "fast"
+def first(path, kind): return float(subprocess.run(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries", "stream=start_time",
+                                                    "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout.split()[0].strip(","))
+for c in (cut, trimmed):
+    n, o = share(c); assert n == 0 and first(o, "v:0") == 0 and first(o, "a:0") < 0.03 and frames_md5(o) == frames_md5(c), (c.name, n, first(o, "v:0"))
+media.run_ffmpeg, media.has_encoder = real_run, real_enc
+print("share by copy PASS")
+
 # controller: share -> Shared folder, clipboard request, not listed as a capture
 ctl = capture_controller.Controller(dict(preferences.DEFAULTS, clips_dir=str(root)))
 got = {}
