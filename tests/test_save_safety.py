@@ -133,6 +133,7 @@ src = tmp / "Clips" / "Game" / "Clip_2026-10-27_10-00-00_30s.mp4"; src.parent.mk
 src.write_bytes(b"v")
 over = tmp / "over.mp4"
 real = (media.run_ffmpeg, media.media_duration, media.video_height, media.audio_tracks, media.has_encoder, media.sdr_filter)
+media.run_quiet = lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "")     # ffprobe can't read it: never copied
 media.run_ffmpeg = lambda cmd, *a, **k: (Path(cmd[-1]).write_bytes(b"\0" * (11 * 1024 * 1024)), 0)[1]
 media.media_duration, media.video_height, media.audio_tracks = (lambda p: 30.0), (lambda p: 1080), (lambda p: 1)
 media.has_encoder, media.sdr_filter = (lambda n: False), (lambda s, vf: vf)
@@ -142,6 +143,7 @@ try:
 except RuntimeError as e:
     assert "10 MB" in str(e) and not over.exists(), e
 (media.run_ffmpeg, media.media_duration, media.video_height, media.audio_tracks, media.has_encoder, media.sdr_filter) = real
+media.run_quiet = real_run
 print("over the size limit fails PASS")
 
 # ---- a copy that comes out over the limit isn't used: the clip is encoded; the voice's track is never picked
