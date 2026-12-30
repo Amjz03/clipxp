@@ -29,6 +29,7 @@ class Controller(QtCore.QObject):
     copy_file = QtCore.Signal(str)         # put this file on the clipboard (main thread)
     storage = QtCore.Signal(dict)          # {"used_gb", "free_gb", "over", "low"}
     library_changed = QtCore.Signal()
+    recent_ready = QtCore.Signal()         # thumbnails or lengths of the Recent row were made after the start
     status = QtCore.Signal(dict)
     buffer_frames = QtCore.Signal(list)    # [(started, ended, picture or None)]: the last minutes, file by file
     buffer_preview = QtCore.Signal(float, str)   # (wall-clock time, picture) asked for by buffer_picture_at
@@ -1059,8 +1060,32 @@ class Controller(QtCore.QObject):
                 self._following.release()
         threading.Thread(target=run, daemon=True).start()
 
+    RECENT_WAIT = 10      # seconds the Recent row waits for the recording to start, at most
+
+    def _fill_recent(self, recording: threading.Event):
+        """Thumbnails and lengths for the Recent row. FFmpeg takes seconds for clips that have none yet, so
+        recording starts first; an OBS that's slow to start doesn't keep the pictures away for long."""
+        recording.wait(self.RECENT_WAIT)
+        made = False
+        for p in self.recent[:8]:
+            try:
+                if not self.thumb(p) and media.make_thumb(p, self.thumbs_dir):
+                    made = True
+                if p.suffix.lower() != ".png" and p not in self.lengths:
+                    self.lengths[p] = media.media_duration(p)
+                    made = True
+            except Exception:       # one bad capture never holds up the others
+                runtime.log.exception("could not make the thumbnail of %s", p)
+        try:
+            self.save_lengths()
+        except OSError:
+            runtime.log.exception("could not save the clip lengths")
+        if made:
+            runtime.safe_emit(self.recent_ready)
+
     def startup(self, screen_size: tuple[int, int] | None = None):
         self.screen_px = screen_size
+        recording = threading.Event()       # set once the recording was asked for, whether it started or not
 
         def run():
             runtime.touch_alive()
@@ -1072,11 +1097,6 @@ class Controller(QtCore.QObject):
             elif runtime.IS_WINDOWS and not obs_client.obs_running() and obs_client.start_obs():
                 self._wait_for_obs()
             self.check_storage()
-            for p in self.recent[:8]:  # thumbnails and lengths for the Recent row
-                media.make_thumb(p, self.thumbs_dir)
-                if p.suffix.lower() != ".png" and p not in self.lengths:
-                    self.lengths[p] = media.media_duration(p)
-            self.save_lengths()
             try:
                 self.apply_mic()
                 self.obs.set_mic_muted(not self.cfg.get("mic_on", True))   # Settings → Record your microphone
@@ -1105,9 +1125,11 @@ class Controller(QtCore.QObject):
             except Exception:
                 runtime.log.exception("couldn't start the replay buffer")
                 self.toast.emit(self._cant_record(), "error")
+            recording.set()
             self.refresh_status()   # e.g. a recording still running after a restart
             runtime.log.info("start-up done")
         threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=self._fill_recent, args=(recording,), daemon=True).start()
         self._buffer_watch = QtCore.QTimer(self, interval=60_000, timeout=self._watch_buffer)
         self._buffer_watch.start()
 

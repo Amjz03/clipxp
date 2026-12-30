@@ -111,6 +111,7 @@ def main():
     toast.share_capture.connect(lambda path: (menu.view_capture(path), viewer.enter_share()))
     ctl.storage.connect(menu.show_storage)
     ctl.library_changed.connect(menu.refresh_recent)
+    ctl.recent_ready.connect(menu.refresh_recent)
 
     def to_clipboard(path: str):
         # a file on the clipboard, like Ctrl+C in Explorer: paste into Discord, WhatsApp, a chat

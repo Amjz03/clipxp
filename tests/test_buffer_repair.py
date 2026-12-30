@@ -97,3 +97,82 @@ print("gives up cleanly PASS")
 ctl, toasts = controller(FakeObs()); ctl.obs.active = True
 assert ctl.heal_buffer() and ctl.obs.restarts == 0 and toasts == []
 print("running PASS")
+
+# ---- a start records first: thumbnails and lengths for the Recent row (seconds of FFmpeg) come after it
+import hashlib, threading, time
+from unittest.mock import patch
+from PySide6 import QtCore
+from clipxp import media, runtime
+
+
+def wait_for(what, why):
+    end = time.monotonic() + 20
+    while not what():
+        assert time.monotonic() < end, why
+        time.sleep(0.01)
+
+
+class StartObs:
+    def __init__(self, order, slow=None): self.order, self.slow, self.on = order, slow, False
+    def buffer_active(self): return self.on
+    def start_buffer(self, *a):
+        if self.slow: self.slow.wait(20)
+        self.order.append("record"); self.on = True
+        return True
+    def __getattr__(self, name): return lambda *a, **k: None
+
+
+def start(order, make_thumb, slow=None, wait=20):
+    clips = Path(tempfile.mkdtemp())
+    (clips / "Game").mkdir()
+    for i in range(3):
+        (clips / "Game" / f"Clip_{i}.mp4").write_bytes(b"x")
+    with patch.object(capture_controller.Controller, "_remake_hdr_thumbs"):
+        c = capture_controller.Controller(dict(preferences.DEFAULTS, clips_dir=str(clips)))
+    c.engine, c.obs, c.RECENT_WAIT = False, StartObs(order, slow), wait
+    c.auto_setup = lambda *a: order.append("setup")
+    c.check_storage = c.refresh_status = lambda: None
+    c.ready = []
+    c.recent_ready.connect(lambda: c.ready.append(1), QtCore.Qt.DirectConnection)
+    media.make_thumb = make_thumb
+    media.media_duration = lambda p: order.append("length") or 3.0
+    c.startup((1920, 1080))
+    return c
+
+
+kept = media.make_thumb, media.media_duration
+runtime.ALIVE = obs_client.BUFFER_DIR.parent / "alive"
+with patch.object(runtime, "IS_WINDOWS", False):       # never the OBS on this PC
+    order = []
+    c = start(order, lambda p, d: order.append("thumb") or d / "made.jpg")
+    wait_for(lambda: c.ready, "the bar is told when its pictures are there")
+    assert order == ["setup", "record"] + ["thumb", "length"] * 3, order
+    assert len(c.lengths) == 3 and c._lengths_file.exists() and c.ready == [1]
+
+    order = []                                         # a capture that can't be read: the recording and the others go on
+    def broken(p, d):
+        order.append("thumb")
+        raise OSError("can't be read")
+    c = start(order, broken)
+    wait_for(c._lengths_file.exists, "the lengths are saved whatever happened")
+    assert order == ["setup", "record"] + ["thumb"] * 3, order
+
+    order, slow = [], threading.Event()                # OBS takes long to start: the pictures don't wait for it
+    c = start(order, lambda p, d: order.append("thumb") or d / "made.jpg", slow, wait=0.05)
+    wait_for(lambda: c.ready, "pictures though nothing records yet")
+    assert "record" not in order, order
+    slow.set(); wait_for(lambda: "record" in order, "and it still records")
+media.make_thumb, media.media_duration = kept
+print("a start records before it makes thumbnails PASS")
+
+# ---- a thumbnail being made isn't there for anyone until it's whole
+thumbs, clip = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()) / "Clip.mp4"
+clip.write_bytes(b"x")
+final, seen = thumbs / (hashlib.md5(str(clip).encode()).hexdigest() + ".jpg"), []
+def ffmpeg(cmd):
+    Path(cmd[-1]).write_bytes(b"half"); seen.append(final.exists()); Path(cmd[-1]).write_bytes(b"whole")
+with patch.object(media, "find_tool", lambda name: name), patch.object(media, "is_hdr", lambda p: False), \
+        patch.object(media, "run_quiet", ffmpeg):
+    assert media.make_thumb(clip, thumbs) == final and seen == [False]
+assert final.read_bytes() == b"whole" and list(thumbs.iterdir()) == [final], list(thumbs.iterdir())
+print("no half thumbnails PASS")

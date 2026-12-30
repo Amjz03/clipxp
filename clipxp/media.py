@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 from . import language, runtime
@@ -420,6 +421,21 @@ def make_thumb(path: Path, thumbs_dir: Path) -> Path | None:
     if not ffmpeg or not path.exists():
         return None
     seek = [] if path.suffix.lower() == ".png" else ["-sseof", "-1"]
-    run_quiet([ffmpeg, "-y", "-v", "error", *seek, "-i", str(path), "-frames:v", "1",
-               "-vf", sdr_filter(path, "scale=480:-2"), "-q:v", "4", str(thumb)])
+    # a name of this thread's own until it's whole: another thread may be reading or making the same one
+    part = thumb.with_name(f"{thumb.stem}.{threading.get_ident()}.jpg")
+    try:
+        run_quiet([ffmpeg, "-y", "-v", "error", *seek, "-i", str(path), "-frames:v", "1",
+                   "-vf", sdr_filter(path, "scale=480:-2"), "-q:v", "4", str(part)])
+        for _ in range(5):
+            if not part.exists() or thumb.exists():      # nothing came out, or another thread was first
+                break
+            try:
+                os.replace(part, thumb)
+            except PermissionError:      # Windows: an antivirus still looks at the new file
+                time.sleep(0.1)
+    finally:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
     return thumb if thumb.exists() else None
