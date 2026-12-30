@@ -14,6 +14,7 @@ clipxp/          application package
   windows.py          display/window integration, process launch and startup registration
   engine.py           the recording engine (libobs) inside the app
   obs_client.py       encoder plans; OBS Studio over its WebSocket (the fallback)
+  live_join.py        joins a recording while it runs, so Stop is quick
   media.py            FFmpeg, trimming, previews, export and audio processing
   catalog.py          capture names, sizes, folders and storage helpers
   capture_controller.py  capture/library operations and background work

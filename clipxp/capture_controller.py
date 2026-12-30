@@ -13,7 +13,7 @@ import shutil
 import threading
 import time
 
-from . import catalog, engine, language, media, obs_client, preferences, runtime, windows
+from . import catalog, engine, language, live_join, media, obs_client, preferences, runtime, windows
 
 
 # ---------------------------------------------------------------- logic
@@ -85,6 +85,9 @@ class Controller(QtCore.QObject):
                 old.unlink()
             except OSError:
                 pass
+        live_join.clear_old(self.thumbs_dir)
+        self._live: live_join.LiveJoin | None = None      # the running recording's copy, joined as it goes
+        self._stopping = False                   # Stop was chosen and the recording is being put together
         if runtime.IS_WINDOWS:
             for hide in (self.thumbs_dir, obs_client.BUFFER_DIR.parent):
                 ctypes.windll.kernel32.SetFileAttributesW(str(hide), 0x02)  # hidden
@@ -561,7 +564,7 @@ class Controller(QtCore.QObject):
     def refresh_status(self):
         def run():
             try:
-                rec = self._recording()
+                rec = None if self._stopping else self._recording()
                 active = self.obs.buffer_active()
                 keep = int(self.cfg["buffer_minutes"]) * 60
                 held = self._last_run(self._segments()) if active else []
@@ -631,6 +634,7 @@ class Controller(QtCore.QObject):
         """Closes OBS the polite way (like clicking ✕) and starts it again with the buffer on.
         True once the buffer runs. If OBS won't close (an error box it's waiting on), it's ended.
         The engine inside the app only stops and starts its recording."""
+        self.drop_live()
         if self.engine:
             return self.obs.restart()
         path = obs_client.find_obs_exe()
@@ -718,6 +722,7 @@ class Controller(QtCore.QObject):
         if not self._healing.acquire(blocking=False):
             return False                      # already being repaired
         try:
+            self.drop_live()                  # the recording has a gap: Stop joins its files
             try:
                 if self.obs.start_buffer():
                     self._heal_failed_at = -1e9
@@ -1155,7 +1160,8 @@ class Controller(QtCore.QObject):
 
     def _start_stop(self, game: str, at: float | None = None):
         """Recording uses the same files as the last minutes: Start has OBS begin a new file and the
-        recording is that file on; Stop cuts at `at` (else now) and joins them (kept until then)."""
+        recording is that file on; Stop cuts at `at` (else now) and joins them (kept until then).
+        live_join has most of that done by then; when it can't say it's whole, all of it is joined here."""
         rec = self._recording()
         if not rec:
             if not self.obs.buffer_active() and not self.heal_buffer():
@@ -1169,17 +1175,36 @@ class Controller(QtCore.QObject):
                 runtime.log.warning("OBS didn't start a new file: the recording starts from a keyframe before Start")
                 return
             preferences.update_state(lambda s: s.get("recording", {}).update(since=started, fresh=True))
+            self.drop_live()
+            self._live = live_join.LiveJoin(self.thumbs_dir, lambda: [
+                s for s in self._segments() if s[1] >= started - 0.05])     # as _between picks them
             return
         until = min(at or time.time(), time.time())
-        with self._saving():
-            segs = self._finished_segments()
-            files, inpoint, outpoint = self._between(segs, rec["since"], until, bool(rec.get("fresh")))
-            dest = self._new_path(self.folder_for(rec.get("game") or game), f"Recording_{self._stamp()}", files[0].suffix)
-            media.join(files, inpoint, dest, outpoint=outpoint)
-        preferences.update_state(lambda s: s.pop("recording", None))
-        self.recording.emit(False)
+        self.toast.emit(language.tr("Saving…"), "info")
+        try:
+            with self._saving():
+                segs = self._finished_segments()
+                self._stopping = True
+                self.recording.emit(False)
+                files, inpoint, outpoint = self._between(segs, rec["since"], until, bool(rec.get("fresh")))
+                dest = self._new_path(self.folder_for(rec.get("game") or game), f"Recording_{self._stamp()}", files[0].suffix)
+                live, self._live = self._live, None
+                if not (live and live.finish(files, outpoint, dest)):
+                    media.join(files, inpoint, dest, outpoint=outpoint)
+            preferences.update_state(lambda s: s.pop("recording", None))
+        except Exception:
+            self._stopping = False
+            self.refresh_status()       # not saved: the recording still runs, and says so again
+            raise
+        self._stopping = False
         length = media.media_duration(dest) or 0
         self._done(language.tr("Length {length}", length=language.clock(int(length * 1000))), dest)
+
+    def drop_live(self):
+        """The copy made while recording goes (ClipXP closes): the recording's own files stay."""
+        live, self._live = self._live, None
+        if live:
+            live.drop()
 
     # ---- screenshot
     def screenshot(self, game: str = windows.DESKTOP):

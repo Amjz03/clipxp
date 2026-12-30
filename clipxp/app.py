@@ -65,6 +65,7 @@ def main():
                                     names=", ".join(preferences.CONFIG_PROBLEM)))
 
     ctl = capture_controller.Controller(cfg)
+    app.aboutToQuit.connect(ctl.drop_live)
     # Where captures went instead, said once and calmly: it all works, there's nothing to do.
     # (Windows Security's settings stay the user's: we don't ask anyone to change them.)
     moved_notice = None
