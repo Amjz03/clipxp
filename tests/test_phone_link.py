@@ -299,6 +299,19 @@ link.stop()
 phone_link.phone_copy, media.frame_rate = real_copy, real_rate
 print("download while made PASS")
 
+# every encoder makes a keyframe every 2 seconds: the growing copy is written up to its last one, so a longer wait
+# (250 frames on the processor) shows the code later
+tried, real = [], (media.find_tool, media.has_encoder, media.run_ffmpeg)
+media.find_tool, media.has_encoder = lambda name: name if name == "ffmpeg" else None, lambda name: True
+media.run_ffmpeg = lambda cmd, *a, **k: (tried.append(cmd), 1)[1]
+media.is_hdr, was_hdr = lambda p: False, media.is_hdr
+assert not phone_link.phone_copy(clip, tmp / "none.mp4", True, False)
+media.find_tool, media.has_encoder, media.run_ffmpeg = real
+media.is_hdr = was_hdr
+assert {c[c.index("-c:v") + 1] for c in tried} == {"hevc_nvenc", "libx265", "libx264"}
+assert all(c[c.index("-g") + 1] == "60" for c in tried), tried
+print("keyframes PASS")
+
 # HDR as OBS records it (10-bit PQ) goes into normal colours on the graphics card, through a LUT made from
 # media.TO_SDR: the same colours as the processor's way. Anything else (SDR, HLG, 8-bit) never uses the LUT.
 ff = media.find_tool("ffmpeg")

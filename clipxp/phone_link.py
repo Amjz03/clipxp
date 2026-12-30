@@ -120,10 +120,11 @@ def phone_copy(src: Path, out: Path, fps: bool, sdr: bool, on_progress=None, gam
     hdr = media.is_hdr(src) and not sdr          # a clip only slowed down keeps its HDR
     bt2020 = ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
     decode = ["-hwaccel", "auto"]                # read on the graphics card when it can (AV1 1440p120 is heavy)
+    keys = ["-g", str(PHONE_FPS * 2)]            # a fragment ends at a keyframe: the phone can start after 2 s of clip
     tries = []                                   # the graphics card first; FFmpeg lists NVENC even with no NVIDIA card
     if media.has_encoder("hevc_nvenc"):   # p3: a minute of 1440p120 in 11 s (p5: 18 s), about 8% bigger
         nvenc = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-maxrate", "80M",
-                 "-g", str(PHONE_FPS * 2)] + (["-profile:v", "main10", *bt2020] if hdr else [])
+                 *keys] + (["-profile:v", "main10", *bt2020] if hdr else [])
         if not sdr:   # only slowed down: frames never leave the card (a minute of 1440p120 AV1: 15 s, was 52 s)
             tries.append((["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"], nvenc, "hvc1", vf))
         elif pq10(src) and (lut := sdr_lut()) is not None:   # TO_SDR as a LUT on the card (20 s in 4.9 s, was 13.3)
@@ -138,12 +139,12 @@ def phone_copy(src: Path, out: Path, fps: bool, sdr: bool, on_progress=None, gam
                           (f"fps={PHONE_FPS}," if fps else "") + card))
         tries.append((decode, nvenc + ["-pix_fmt", "p010le" if hdr else "yuv420p"], "hvc1", vf))
     if media.has_encoder("libx265"):
-        tries.append((decode, ["-c:v", "libx265", "-preset", "fast", "-crf", "18"] + (
+        tries.append((decode, ["-c:v", "libx265", "-preset", "fast", "-crf", "18", *keys] + (
             ["-profile:v", "main10", "-pix_fmt", "yuv420p10le", "-x265-params",
              "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", *bt2020] if hdr else ["-pix_fmt", "yuv420p"]),
             "hvc1", vf))
     # no HEVC at all: H.264 in normal colours plays everywhere
-    tries.append((decode, ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"], "avc1",
+    tries.append((decode, ["-c:v", "libx264", "-preset", "fast", "-crf", "18", *keys, "-pix_fmt", "yuv420p"], "avc1",
                   ("" if vf == "null" else vf + ",") + media.TO_SDR if hdr else vf))
     for pre, video, tag, filters in tries:
         code = media.run_ffmpeg([ffmpeg, "-y", "-v", "error", *pre, "-i", str(src), "-map", "0:v:0",
